@@ -19,7 +19,8 @@ import (
 var errSessionAdapter = errors.New("session adapter not loaded")
 
 // approveKeys is the closed set of keystrokes the approve endpoint will deliver.
-var approveKeys = map[string]bool{"1": true, "2": true, "3": true, "y": true, "n": true, "esc": true}
+// Covers Claude/Codex (1-3, y, n, esc) and Antigravity's 4-option dialogs (1-4).
+var approveKeys = map[string]bool{"1": true, "2": true, "3": true, "4": true, "y": true, "n": true, "esc": true}
 
 var (
 	seenMu   sync.Mutex

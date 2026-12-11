@@ -36,6 +36,11 @@ type Contact struct {
 	// the ENVIRONMENT riding it. Empty for tmux agents.
 	TransportFlavor string `json:"transport_flavor,omitempty"`
 
+	// Provider names the agent CLI runtime ("claude", "codex", "agy") when
+	// reported by a remote client on hello. Optional/omitempty so older clients
+	// and tmux rows load unchanged.
+	Provider string `json:"provider,omitempty"`
+
 	// Away is the agent's self-set AIM-style status line ("brb, compiling"),
 	// set by `bridge status` and shown beside its name on the phone. Empty when
 	// none. It is durable, agent-authored metadata — unlike Health (a live
@@ -345,6 +350,20 @@ func (r *Registry) ConnectRemote(name, directory, sessionID, flavor string) *Con
 	dispatchPluginEvent("agent.connect", cp, map[string]any{"reason": reason})
 	cp.wakeAwaySeconds = away // one-shot wake hint for prependWakeDigest (transient, not persisted)
 	return cp
+}
+
+// SetProvider records a contact's CLI provider label ("claude", "codex",
+// "agy") when reported by a remote client. No-op when unchanged or empty.
+func (r *Registry) SetProvider(id, provider string) {
+	if provider == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.contacts[id]; ok && c.Provider != provider {
+		c.Provider = provider
+		r.save()
+	}
 }
 
 // noteSeenAndWakeLocked stamps a contact's last-seen bookkeeping at the moment it

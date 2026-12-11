@@ -78,3 +78,84 @@ test('fallback: an unparseable prompt still offers Yes/No/Esc with the canonical
   await h.click(keyButton(h, '1.'));
   assert.equal(h.lastCallTo('/api/approve').body.key, '1');
 });
+
+test('parses Codex › cursor options including option 1', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+  const codexPrompt = [
+    '  $ brew install node',
+    '',
+    '› 1. Yes, proceed (y)',
+    '  2. Yes, and don\'t ask again for commands that start with `brew install node` (p)',
+    '  3. No, and tell Codex what to do differently (esc)',
+    '',
+    '  Press enter to confirm or esc to cancel',
+  ].join('\n');
+  await h.sse({ id: 101, type: 'attention', agent: 'vint', name: 'vint', text: codexPrompt });
+
+  const labels = h.qsa('#feed .keys .key-opt').map((b) => b.textContent);
+  assert.deepEqual(labels, [
+    '1. Yes, proceed (y)',
+    '2. Yes, and don\'t ask again for commands that start with `brew install node` (p)',
+    '3. No, and tell Codex what to do differently (esc)',
+    '⎋ Esc',
+  ]);
+  await h.click(keyButton(h, '1.'));
+  assert.deepEqual(h.lastCallTo('/api/approve').body, { agent: 'vint', key: '1' });
+});
+
+test('parses Antigravity > cursor 4-option command prompt and sends key 4 on deny', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+  const agyPrompt = [
+    'Earlier plan in scrollback:',
+    '  1. Inspect logs',
+    '  2. Patch prompt parser',
+    '',
+    'Requesting permission for:',
+    '   echo hello_prompt_test',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    "  2. Yes, and always allow in this conversation for commands that start with 'echo'",
+    "  3. Yes, and always allow for commands that start with 'echo' (Persist to settings.json)",
+    '  4. No, cancel',
+    '',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+    '   ',
+    '   ',
+  ].join('\n');
+  await h.sse({ id: 102, type: 'attention', agent: 'vint', name: 'vint', text: agyPrompt });
+
+  const labels = h.qsa('#feed .keys .key-opt').map((b) => b.textContent);
+  assert.deepEqual(labels, [
+    '1. Yes, run command',
+    "2. Yes, and always allow in this conversation for commands that start with 'echo'",
+    "3. Yes, and always allow for commands that start with 'echo' (Persist to settings.json)",
+    '4. No, cancel',
+    '⎋ Esc',
+  ]);
+  assert.equal(keyButton(h, '4.').classList.contains('deny'), true);
+  await h.click(keyButton(h, '4.'));
+  assert.deepEqual(h.lastCallTo('/api/approve').body, { agent: 'vint', key: '4' });
+});
+
+test('parses Antigravity unnumbered folder-trust prompt', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+  const agyTrust = [
+    'Do you trust the contents of this project?',
+    '> Yes, I trust this folder',
+    '  No, exit',
+    '  ↑/↓ Navigate · enter Confirm',
+  ].join('\n');
+  await h.sse({ id: 103, type: 'attention', agent: 'vint', name: 'vint', text: agyTrust });
+
+  const labels = h.qsa('#feed .keys .key-opt').map((b) => b.textContent);
+  assert.deepEqual(labels, ['Yes, I trust this folder', 'No, exit', '⎋ Esc']);
+  await h.click(keyButton(h, 'Yes,'));
+  assert.deepEqual(h.lastCallTo('/api/approve').body, { agent: 'vint', key: 'y' });
+});

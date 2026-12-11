@@ -48,81 +48,130 @@ func hasApprovedPromptSuppression(contactID string) bool {
 	return ok
 }
 
-// looksLikePrompt reports whether a captured pane is showing a Claude Code
-// permission dialog right now — the gate that keeps routine idle/waiting
-// notifications from raising a false attention card.
+// promptTailWindow returns the last maxLines lines of pane after stripping
+// trailing blank or whitespace-only rows. Both tmux capture-pane and Emacs
+// vterm often pad empty rows below a dialog with spaces to terminal width,
+// which would otherwise push the top of a dialog out of the tail window.
+func promptTailWindow(pane string, maxLines int) []string {
+	raw := strings.Split(strings.ReplaceAll(pane, "\r\n", "\n"), "\n")
+	end := len(raw)
+	for end > 0 && strings.TrimSpace(raw[end-1]) == "" {
+		end--
+	}
+	lines := raw[:end]
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return lines
+}
+
+// hasASCIIDialogFrame reports whether lines contain an Antigravity-style ASCII
+// '>' selection menu while rejecting markdown blockquotes ("> 1.\n> 2.") and
+// bare user-input lines ("> 1. fix bug").
+func hasASCIIDialogFrame(lines []string) bool {
+	tail := strings.Join(lines, "\n")
+	low := strings.ToLower(tail)
+	hasAgyChrome := strings.Contains(low, "↑/↓ navigate") ||
+		strings.Contains(low, "requesting permission for:") ||
+		strings.Contains(low, "run this command?") ||
+		strings.Contains(low, "do you trust the contents")
+
+	// 1. Numbered ASCII cursor menu (e.g. "> 1. Yes, run command" + "  2. ...").
+	// Reject markdown blockquotes where multiple lines start with "> N.".
+	selectedIdx := -1
+	selectedCount := 0
+	for i, ln := range lines {
+		if asciiNumberedOptionRe.MatchString(ln) {
+			selectedIdx = i
+			selectedCount++
+		}
+	}
+	if selectedCount == 1 {
+		hasSibling := false
+		for j := selectedIdx - 6; j <= selectedIdx+6; j++ {
+			if j < 0 || j >= len(lines) || j == selectedIdx {
+				continue
+			}
+			if plainNumberedOptionRe.MatchString(lines[j]) {
+				hasSibling = true
+				break
+			}
+		}
+		if hasSibling || hasAgyChrome {
+			return true
+		}
+	}
+
+	// 2. Unnumbered ASCII choice menu (e.g. Antigravity folder trust:
+	// "> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm").
+	if strings.Contains(low, "↑/↓ navigate") && strings.Contains(low, "enter confirm") {
+		for i, ln := range lines {
+			if asciiChoiceOptionRe.MatchString(ln) {
+				for j := i + 1; j < len(lines) && j <= i+3; j++ {
+					if indentedChoiceOptionRe.MatchString(lines[j]) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// looksLikePrompt reports whether a captured pane is showing an interactive
+// permission or trust dialog right now (Claude Code, Codex, or Antigravity) —
+// the gate that keeps routine idle/waiting output from raising a false card.
 func looksLikePrompt(pane string) bool {
 	if pane == "" {
 		return false
 	}
-	// Judge only the pane's last screenful and demand the dialog's actual
-	// FRAME, not its vocabulary: agents constantly write prose ABOUT prompts
-	// ("1. Yes", "esc to cancel"), and the old substring test minted fake
-	// attention cards out of agent chatter — including message text captured
-	// off the pane. A real dialog has the ❯ SELECTION CURSOR sitting ON a
-	// numbered option (dialogFrameRe) plus proceed vocabulary. Keying on the
-	// cursor-on-the-option-line rather than a ❯ anywhere is what stops an idle
-	// agent — whose bare ❯ input caret is ALWAYS on screen — from minting a false
-	// card the moment it prints a numbered plan and asks "would you like to
-	// proceed?" (the vocab-bearing half of the quick-wolf class; see
-	// paneShowsDialog for the full story).
-	lines := strings.Split(strings.TrimRight(pane, "\n"), "\n")
-	if len(lines) > 18 {
-		lines = lines[len(lines)-18:]
+	lines := promptTailWindow(pane, 22)
+	if len(lines) == 0 {
+		return false
 	}
 	tail := strings.Join(lines, "\n")
+	if !dialogFrameMatches(lines, tail) {
+		return false
+	}
 	low := strings.ToLower(tail)
-	hasProceed := strings.Contains(low, "do you want") ||
+	return strings.Contains(low, "do you want") ||
 		strings.Contains(low, "esc to cancel") ||
 		strings.Contains(low, "no, and tell") ||
 		strings.Contains(low, "yes, and") ||
-		// Real CC dialogs the strict set missed (review H7): the folder-trust
-		// prompt ("Do you trust the files…" / "Enter to confirm · Esc to exit")
-		// and other confirm framings. Broadened so PromptOpen is set — and so
-		// the delivery guard refuses — for the dialogs an agent actually hits.
 		strings.Contains(low, "do you trust") ||
 		strings.Contains(low, "enter to confirm") ||
-		strings.Contains(low, "would you like")
-	return dialogFrameRe.MatchString(tail) && hasProceed
+		strings.Contains(low, "would you like") ||
+		strings.Contains(low, "run this command?") ||
+		strings.Contains(low, "requesting permission for:") ||
+		strings.Contains(low, "yes, proceed") ||
+		strings.Contains(low, "yes, run") ||
+		strings.Contains(low, "yes, i trust") ||
+		(strings.Contains(low, "↑/↓ navigate") && strings.Contains(low, "enter confirm"))
+}
+
+// dialogFrameMatches is the shared frame test backing both paneShowsDialog and
+// looksLikePrompt: Claude (❯) or Codex (›) cursor on a numbered option, or an
+// Antigravity (>) selection menu with sibling/chrome disambiguation.
+func dialogFrameMatches(lines []string, tail string) bool {
+	return dialogFrameRe.MatchString(tail) || hasASCIIDialogFrame(lines)
 }
 
 // paneShowsDialog is the conservative DELIVERY gate: does the pane's last
-// screenful show the FRAME of an interactive dialog — the ❯ SELECTION CURSOR
-// sitting on a numbered option line ("❯ 1. Yes")? Delivery refuses on the frame
-// alone, without the proceed vocabulary looksLikePrompt (the card gate) also
-// wants, because a trailing Enter would blind-select whatever option is
-// highlighted — numbered trust and plan dialogs included. looksLikePrompt is a
-// strict SUBSET (it ANDs this same frame with proceed vocabulary), so anything
-// that raises an attention card also blocks a blind delivery.
-//
-// The ❯ glyph is OVERLOADED: Claude Code's IDLE input caret is a bare ❯, while a
-// dialog's selection cursor is ❯ immediately before a numbered option. The old
-// test (❯ ANYWHERE in the tail AND a numbered line ANYWHERE, checked
-// independently) conflated the two — an idle agent with a numbered list anywhere
-// in its scrollback tripped the gate and had its mail HELD as if a dialog were
-// open, with zero trace (health stayed ok, no card, no audit line). That silently
-// held quick-wolf's 8 messages on 2026-07-08. Requiring the cursor ON the option
-// line disambiguates them and loses no real dialog: across 356 real production
-// captures on BOTH transports the selected option always renders " ❯ N." with a
-// plain leading space (the emacs/vterm client's buffer-substring-no-properties and
-// tmux's capture-pane -p both strip ANSI/borders), and dialogFrameRe uses \d+ (not
-// [123]) so a selection past option 3 is still caught.
-//
-// KNOWN GAP (pre-existing, not closed here; tracked separately): a dialog with a
-// ❯ input field but NO numbered option — the "tell Claude what to do differently"
-// free-text box reachable by choosing option 3 — matches neither gate, so a queued
-// line could be typed into it. The old gate missed it too; closing it needs a
-// distinct text-input-frame detector, out of scope for this delivery-gate fix.
+// screenful show the FRAME of an interactive dialog (Claude ❯, Codex ›, or
+// Antigravity > selection menu)? Delivery refuses on the frame alone, without
+// the proceed vocabulary looksLikePrompt (the card gate) also wants, because a
+// trailing Enter would blind-select whatever option is highlighted.
+// looksLikePrompt is a strict SUBSET of paneShowsDialog, so anything that
+// raises an attention card also blocks blind delivery.
 func paneShowsDialog(pane string) bool {
 	if pane == "" {
 		return false
 	}
-	lines := strings.Split(strings.TrimRight(pane, "\n"), "\n")
-	if len(lines) > 18 {
-		lines = lines[len(lines)-18:]
+	lines := promptTailWindow(pane, 22)
+	if len(lines) == 0 {
+		return false
 	}
-	tail := strings.Join(lines, "\n")
-	return dialogFrameRe.MatchString(tail)
+	return dialogFrameMatches(lines, strings.Join(lines, "\n"))
 }
 
 // paneReadyForDelivery reports whether it is safe to send-keys into c's pane
@@ -141,42 +190,85 @@ func paneReadyForDelivery(c *Contact) bool {
 	return !paneShowsDialog(tmuxCapturePane(c))
 }
 
-// dialogFrameRe matches a dialog's SELECTED option — the ❯ cursor on the SAME
-// line as its numbered option ("❯ 1. Yes", " ❯ 2. No"). The ❯ is REQUIRED and
-// adjacent to the number, so a bare idle ❯ input caret paired with a distant
-// numbered list (agent prose) no longer reads as a dialog. Both the delivery gate
-// (paneShowsDialog) and the card gate (looksLikePrompt, which additionally
-// requires proceed vocabulary) key off this one frame test; \d+ (not [123]) so a
-// selection on option 4+ is still caught.
-var dialogFrameRe = regexp.MustCompile(`(?m)^\s*❯\s*\d+\.\s`)
+// dialogFrameRe matches a dialog's SELECTED numbered option for Claude (❯) or
+// Codex (›) on the SAME line as its numbered option ("❯ 1. Yes", "› 1. Yes").
+// The cursor is REQUIRED and adjacent to the number, so a bare idle input caret
+// paired with a distant numbered list (agent prose) does not read as a dialog.
+var dialogFrameRe = regexp.MustCompile(`(?m)^\s*[❯›]\s*\d+\.\s`)
+
+// Antigravity (agy) renders selection menus with an ASCII '>' cursor. These
+// helpers require sibling options or dialog chrome (see hasASCIIDialogFrame) so
+// markdown blockquotes ("> 1.\n> 2.") and idle "> " input never trip the gate.
+var (
+	asciiNumberedOptionRe  = regexp.MustCompile(`^\s*>\s*\d+\.\s+\S`)
+	plainNumberedOptionRe  = regexp.MustCompile(`^\s+\d+\.\s+\S`)
+	asciiChoiceOptionRe    = regexp.MustCompile(`^\s*>\s+\S`)
+	indentedChoiceOptionRe = regexp.MustCompile(`^\s{2,}\S`)
+)
 
 // timeNowUnix returns the current unix time in seconds.
 func timeNowUnix() int64 { return time.Now().Unix() }
 
 // firstPromptLine pulls the most informative line out of a permission-dialog
-// capture for a push body: the tool call (Bash(...)), the "don't ask again
-// for: X" command family, or the command line just above the approval ask.
+// capture for a push body and MarkPrompt dedup signature:
+//  1. Claude tool invocation: Bash(git push) / Write(file.go)
+//  2. Antigravity command/permission subject: line after "Requesting permission for:"
+//  3. Codex shell command: "$ <cmd>"
+//  4. "don't ask again for: <cmd>" command family
+//  5. Antigravity workspace trust path: line after "Accessing workspace:"
+//  6. First meaningful line above an approval question
 func firstPromptLine(pane string) string {
-	lines := strings.Split(pane, "\n")
-	// 1. a tool invocation like Bash(git push) / Write(file.go)
-	for _, ln := range lines {
-		t := strings.TrimSpace(strings.TrimLeft(ln, "⏺ "))
+	lines := promptTailWindow(pane, 30)
+	// 1. Claude tool invocation like Bash(git push) / Write(file.go) (prefer bottom-most in tail)
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(strings.TrimLeft(lines[i], "⏺ "))
 		if toolCallRe.MatchString(t) {
 			return t
 		}
 	}
-	// 2. the "don't ask again for: <cmd>" hint names the command family
-	for _, ln := range lines {
-		if i := strings.Index(strings.ToLower(ln), "don't ask again for:"); i >= 0 {
-			if cmd := strings.TrimSpace(ln[i+len("don't ask again for:"):]); cmd != "" {
+	// 2. Antigravity: "Requesting permission for:\n   <command>"
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(strings.ToLower(lines[i]), "requesting permission for:") {
+			for j := i + 1; j < len(lines); j++ {
+				if t := strings.TrimSpace(lines[j]); t != "" {
+					return t
+				}
+			}
+		}
+	}
+	// 3. Codex: "$ <command>"
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(t, "$ ") && len(strings.TrimSpace(t[2:])) > 0 {
+			return t
+		}
+	}
+	// 4. the "don't ask again for: <cmd>" hint names the command family
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := lines[i]
+		if idx := strings.Index(strings.ToLower(ln), "don't ask again for:"); idx >= 0 {
+			if cmd := strings.TrimSpace(ln[idx+len("don't ask again for:"):]); cmd != "" {
 				return strings.TrimSuffix(cmd, " *")
 			}
 		}
 	}
-	// 3. the first meaningful line above the approval ask is the command
-	for i, ln := range lines {
-		low := strings.ToLower(ln)
-		if strings.Contains(low, "requires approval") || strings.Contains(low, "do you want to proceed") {
+	// 5. Antigravity folder trust: "Accessing workspace:\n\n/path"
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(strings.ToLower(lines[i]), "accessing workspace:") {
+			for j := i + 1; j < len(lines); j++ {
+				if t := strings.TrimSpace(lines[j]); t != "" {
+					return "Trust workspace: " + t
+				}
+			}
+		}
+	}
+	// 6. the first meaningful line above the approval ask is the command
+	for i := len(lines) - 1; i >= 0; i-- {
+		low := strings.ToLower(lines[i])
+		if strings.Contains(low, "requires approval") ||
+			strings.Contains(low, "do you want to proceed") ||
+			strings.Contains(low, "run this command?") ||
+			strings.Contains(low, "would you like to run") {
 			for j := i - 1; j >= 0; j-- {
 				if t := strings.TrimSpace(lines[j]); t != "" {
 					return t

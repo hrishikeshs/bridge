@@ -1490,16 +1490,50 @@ function promptExcerpt(text) {
    daemon's 1/3/esc contract (approveKeys always adds the esc button). */
 /** @param {string} [text] @returns {{key:string, label:string, deny:boolean}[]} */
 function promptOptions(text) {
+  const raw = (text || '').replace(/\r\n/g, '\n').split('\n');
+  let end = raw.length;
+  while (end > 0 && raw[end - 1].trim() === '') end--;
+  const tail = raw.slice(Math.max(0, end - 22), end);
+
   /** @type {{key:string, label:string, deny:boolean}[]} */
-  const options = [];
-  for (const line of (text || '').split('\n')) {
-    const m = line.match(/^\s*(?:❯\s*)?([123])\.\s*(.+?)\s*$/);
+  let group = [];
+  let lastNum = 0;
+  for (const line of tail) {
+    const m = line.match(/^\s*(?:[❯›>]\s*)?([1-4])\.\s*(.+?)\s*$/);
     if (m) {
+      const n = Number(m[1]);
+      // Start a fresh group when numbering restarts (e.g. prose "1. ... 2. ..."
+      // above the real dialog's "1. Yes ... 2. ...").
+      if (n <= lastNum) group = [];
+      lastNum = n;
       const body = m[2].trim();
-      options.push({ key: m[1], label: m[1] + '. ' + body, deny: /^no\b/i.test(body) });
+      group.push({ key: m[1], label: m[1] + '. ' + body, deny: /^no\b/i.test(body) });
     }
   }
-  return options.length ? options : [
+  if (group.length) return group;
+
+  // Antigravity unnumbered choice menus (e.g. folder trust:
+  // "> Yes, I trust this folder" / "  No, exit" / "↑/↓ Navigate · enter Confirm").
+  const low = tail.join('\n').toLowerCase();
+  if (low.includes('↑/↓ navigate') && low.includes('enter confirm')) {
+    /** @type {{key:string, label:string, deny:boolean}[]} */
+    const choices = [];
+    for (const line of tail) {
+      const sel = line.match(/^\s*>\s+(.+?)\s*$/);
+      const body = sel ? sel[1].trim() : null;
+      if (body && /^yes\b/i.test(body)) {
+        choices.push({ key: 'y', label: body, deny: false });
+      } else if (!sel) {
+        const plain = line.match(/^\s{2,}(.+?)\s*$/);
+        if (plain && /^no\b/i.test(plain[1].trim())) {
+          choices.push({ key: 'n', label: plain[1].trim(), deny: true });
+        }
+      }
+    }
+    if (choices.length) return choices;
+  }
+
+  return [
     { key: '1', label: '1. Yes', deny: false },
     { key: '3', label: '3. No', deny: true }];
 }

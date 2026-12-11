@@ -408,6 +408,7 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 			Name      string `json:"name"`
 			Directory string `json:"directory"`
 			SessionID string `json:"session_id"`
+			Provider  string `json:"provider"`
 		} `json:"agents"`
 	}
 	if json.Unmarshal(data, &req) != nil {
@@ -438,6 +439,11 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 	names := make([]string, 0, len(req.Agents))
 	for _, a := range req.Agents {
 		c := registry.ConnectRemote(a.Name, a.Directory, a.SessionID, flavor)
+		if agentProv := sanitizeFlavor(a.Provider); a.Provider != "" {
+			registry.SetProvider(c.ID, agentProv)
+		} else if provider != "" {
+			registry.SetProvider(c.ID, provider)
+		}
 		agents = append(agents, outAgent{ID: c.ID, Name: c.Name})
 		ids[c.ID] = true
 		names = append(names, c.Name)

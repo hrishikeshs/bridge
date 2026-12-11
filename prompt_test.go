@@ -262,3 +262,121 @@ func TestApprovedPromptSuppressesStaleTailUntilCleanFrame(t *testing.T) {
 		t.Fatal("same-command prompt did not re-raise after a clean frame")
 	}
 }
+
+// Real Codex CLI approval capture from wise-deer's vterm.
+const realCodexPromptPane = `
+  Environment: local
+
+  Reason: May I install Node.js on the Mac mini so I can run Bridge's existing PWA behavior harness?
+
+  $ brew install node
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with ` + "`brew install node`" + ` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+`
+
+// Real Antigravity CLI (agy) command approval capture from Neon's vterm.
+const realAgyCommandPromptPane = `
+Command
+────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   echo hello_prompt_test
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'echo'
+  3. Yes, and always allow for commands that start with 'echo' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                              accept-edits · Gemini 4 Carbon · high
+`
+
+// Real Antigravity CLI (agy) folder-trust capture.
+const realAgyTrustPromptPane = `
+Accessing workspace:
+
+/tmp
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                           accept-edits · Gemini 4 Carbon · high
+`
+
+func TestMultiProviderPromptDetection(t *testing.T) {
+	yes := map[string]string{
+		"claude permission":  realPromptPane,
+		"claude trust":       trustPane,
+		"codex command":      realCodexPromptPane,
+		"agy command":        realAgyCommandPromptPane,
+		"agy folder trust":   realAgyTrustPromptPane,
+		"space-padded vterm": realAgyCommandPromptPane + "\n   \n   \n   \n   \n   \n   \n   \n   \n   \n   \n",
+	}
+	for name, pane := range yes {
+		if !paneShowsDialog(pane) {
+			t.Errorf("%s: paneShowsDialog = false, want true", name)
+		}
+		if !looksLikePrompt(pane) {
+			t.Errorf("%s: looksLikePrompt = false, want true", name)
+		}
+	}
+
+	no := map[string]string{
+		"markdown blockquote numbered list":     "> 1. Yes, we can ship this\n> 2. No, cancel the old flag\nWould you like to proceed?",
+		"agy running footer with esc to cancel": "● Running command...\n────────────────────────────────────\n> \n────────────────────────────────────\nesc to cancel                    auto · Gemini 4 Neon · high",
+		"codex idle caret with numbered plan":   "Here is the plan:\n  1. Fix prompt.go\n  2. Run tests\nWould you like to proceed?\n────────────\n› Ask Codex to do anything\n────────────",
+		"agy user typed numbered prompt":        "> 1. Yes, run the tests after you finish",
+	}
+	for name, pane := range no {
+		if paneShowsDialog(pane) {
+			t.Errorf("%s: paneShowsDialog = true, want false", name)
+		}
+		if looksLikePrompt(pane) {
+			t.Errorf("%s: looksLikePrompt = true, want false", name)
+		}
+	}
+}
+
+func TestFirstPromptLineMultiProvider(t *testing.T) {
+	if got := firstPromptLine(realCodexPromptPane); got != "$ brew install node" {
+		t.Errorf("codex firstPromptLine = %q, want %q", got, "$ brew install node")
+	}
+	if got := firstPromptLine(realAgyCommandPromptPane); got != "echo hello_prompt_test" {
+		t.Errorf("agy command firstPromptLine = %q, want %q", got, "echo hello_prompt_test")
+	}
+	if got := firstPromptLine(realAgyTrustPromptPane); got != "Trust workspace: /tmp" {
+		t.Errorf("agy trust firstPromptLine = %q, want %q", got, "Trust workspace: /tmp")
+	}
+}
+
+func TestConsecutiveCodexAndAgyCommandsRefreshCard(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := &Registry{
+		contacts: map[string]*Contact{"c1": {ID: "c1", Name: "Neon", Status: "live", Health: "ok"}},
+		mailbox:  map[string][]MailMessage{},
+		flushing: map[string]bool{},
+	}
+	sig1 := firstPromptLine(realAgyCommandPromptPane)
+	pane2 := "Requesting permission for:\n   git push origin master\n\nRun this command?\n> 1. Yes, run command\n  4. No, cancel\n  ↑/↓ Navigate"
+	sig2 := firstPromptLine(pane2)
+	if sig1 == sig2 {
+		t.Fatalf("distinct agy commands collapsed to same signature %q", sig1)
+	}
+	if got := r.MarkPrompt("c1", sig1); got != promptRaised {
+		t.Fatalf("first agy prompt = %v, want promptRaised", got)
+	}
+	if got := r.MarkPrompt("c1", sig2); got != promptRefreshed {
+		t.Fatalf("second distinct agy prompt = %v, want promptRefreshed", got)
+	}
+}
