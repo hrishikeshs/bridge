@@ -553,7 +553,8 @@ header {
   white-space: nowrap;
 }
 
-/* interrupt (stop mid-thought) — quiet header control, loud meaning */
+/* live terminal peek + interrupt — quiet header controls */
+#term-btn,
 #stop-btn {
   flex: none;
   font-size: 19px;
@@ -565,8 +566,47 @@ header {
   height: 44px;
   padding: 4px 6px;
 }
+#term-btn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 600;
+}
+#term-btn:active,
 #stop-btn:active { color: var(--attn); }
+#term-btn:disabled,
 #stop-btn:disabled { opacity: 0.4; }
+
+.term-panel {
+  max-height: 82vh;
+}
+.term-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+#term-refresh {
+  background: none;
+  border: none;
+  color: var(--accent, var(--attn));
+  font-size: 14px;
+  font-weight: 500;
+  padding: 6px 8px;
+}
+#term-refresh:disabled { opacity: 0.45; }
+.term-output {
+  margin: 8px 0 4px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(18, 18, 22, 0.92);
+  color: #e8e6df;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre;
+  overflow: auto;
+  max-height: 58vh;
+  -webkit-overflow-scrolling: touch;
+}
 
 /* ── context gauge ───────────────────────────────────────────────────────────
    The agent's context-window meter, rendered UNDER the name/status line inside

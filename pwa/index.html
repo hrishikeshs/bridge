@@ -83,6 +83,8 @@
           <span id="thread-name" role="heading" aria-level="1" tabindex="-1"></span>
           <span id="thread-status" class="thread-status" role="status" aria-live="polite"></span>
         </div>
+        <!-- Live Terminal Peek: read-only tail of the agent's terminal. -->
+        <button id="term-btn" class="hidden" title="Live terminal" aria-label="Live terminal">&gt;_</button>
         <!-- Interrupt: a bare Escape to the agent — stop mid-thought. Visible
              whenever the contact is live (health can lag; the need can't). -->
         <button id="stop-btn" class="hidden" aria-label="Interrupt">⏹</button>
@@ -137,6 +139,23 @@
         <button id="action-forward" class="action-item">↪ Forward…</button>
         <button id="action-select" class="action-item">☑ Select…</button>
         <div id="action-reactions"></div>
+      </div>
+    </div>
+
+    <!-- LIVE TERMINAL PEEK — read-only monospace tail of the live agent's
+         terminal (remote attested screen_tail or tmux capture-pane). -->
+    <div id="term-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="term-title">
+      <div class="sheet-backdrop" id="term-backdrop"></div>
+      <div class="sheet-panel term-panel">
+        <div class="sheet-grip"></div>
+        <div class="sheet-header">
+          <span class="sheet-title" id="term-title">Terminal</span>
+          <div class="term-actions">
+            <button id="term-refresh" aria-label="Refresh terminal">↻ Refresh</button>
+            <button id="term-close">Done</button>
+          </div>
+        </div>
+        <pre id="term-output" class="term-output" tabindex="0"></pre>
       </div>
     </div>
 

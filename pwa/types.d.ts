@@ -33,6 +33,7 @@ interface Contact {
   fields?: { status?: string; [k: string]: string | undefined };
   transport?: string;
   transport_flavor?: string;
+  provider?: string;
   /** input+cache tokens ÷ model window, 0/omitted when unknown (context gauge). */
   context_pct?: number;
   /** Route-health L1: present ONLY when a route is genuinely stuck ('offline'

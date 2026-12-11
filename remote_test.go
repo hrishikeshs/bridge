@@ -370,3 +370,72 @@ func TestRemoteReadyDialogBelt(t *testing.T) {
 		t.Error("Ready must be true with ready:true and no dialog on a clean tail")
 	}
 }
+
+func TestHandleScreen(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{
+		contacts: map[string]*Contact{}, mailbox: map[string][]MailMessage{}, flushing: map[string]bool{},
+	}
+	const (
+		contactID = "screen-contact-0000"
+		lease     = "screen-lease-0000"
+	)
+	registry.contacts[contactID] = &Contact{
+		ID: contactID, Name: "Neon", Status: "live", Health: "ok", Transport: "remote", Provider: "agy",
+	}
+	remoteMu.Lock()
+	remoteLeases[lease] = &remoteLease{
+		token:    lease,
+		lastSeen: time.Now(),
+		agents:   map[string]bool{contactID: true},
+		states: map[string]remoteState{
+			contactID: {Ready: true, ScreenTail: "  compiling...\n> ready"},
+		},
+	}
+	remoteLeaseByContact[contactID] = lease
+	remoteMu.Unlock()
+	t.Cleanup(func() {
+		registry = oldRegistry
+		remoteMu.Lock()
+		remoteDeleteLeaseLocked(lease)
+		remoteMu.Unlock()
+	})
+
+	// Missing agent param -> 400
+	bad := httptest.NewRecorder()
+	handleScreen(bad, httptest.NewRequest(http.MethodGet, "/api/screen", nil))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("missing agent status = %d, want 400", bad.Code)
+	}
+
+	// Unknown agent -> 404
+	missing := httptest.NewRecorder()
+	handleScreen(missing, httptest.NewRequest(http.MethodGet, "/api/screen?agent=ghost", nil))
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("unknown agent status = %d, want 404", missing.Code)
+	}
+
+	// Live remote agent -> returns attested screen_tail and provider
+	ok := httptest.NewRecorder()
+	handleScreen(ok, httptest.NewRequest(http.MethodGet, "/api/screen?agent="+contactID, nil))
+	if ok.Code != http.StatusOK {
+		t.Fatalf("live agent status = %d, want 200", ok.Code)
+	}
+	var payload struct {
+		Agent    string `json:"agent"`
+		Name     string `json:"name"`
+		Status   string `json:"status"`
+		Provider string `json:"provider"`
+		Screen   string `json:"screen"`
+	}
+	if err := json.Unmarshal(ok.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/screen response: %v", err)
+	}
+	if payload.Agent != contactID || payload.Name != "Neon" || payload.Status != "live" || payload.Provider != "agy" {
+		t.Fatalf("unexpected metadata: %+v", payload)
+	}
+	if payload.Screen != "  compiling...\n> ready" {
+		t.Fatalf("screen = %q, want %q", payload.Screen, "  compiling...\n> ready")
+	}
+}

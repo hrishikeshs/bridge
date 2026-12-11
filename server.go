@@ -193,6 +193,8 @@ func route(w http.ResponseWriter, r *http.Request) {
 		handleEvents(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/status":
 		handleStatus(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/screen":
+		handleScreen(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/mystatus":
 		handleMyStatus(w, r, id)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/history":

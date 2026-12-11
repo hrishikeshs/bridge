@@ -934,6 +934,7 @@ window.addEventListener('popstate', routeFromLocation);
 function closeTransientSurfaces() {
   closeActionSheet();
   closeForwardSheet();
+  closeTermSheet();
   closeModal($('settings-sheet'));
   closeCompactConfirm();
 }
@@ -1018,6 +1019,7 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
     $('thread-name').textContent = (r && r.name) || '#crew';
     if ($('thread-status').textContent !== 'everyone') $('thread-status').textContent = 'everyone';
     $('stop-btn').classList.add('hidden');
+    $('term-btn').classList.add('hidden');
     renderContextGauge(null);   // ── context gauge ── rooms have no bar
     return;
   }
@@ -1025,9 +1027,10 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   $('thread-name').textContent = (c && c.name) || 'contact';
   const status = threadStatusText(c);
   if ($('thread-status').textContent !== status) $('thread-status').textContent = status;
-  // Interrupt is offered whenever the contact is live — health lags the
-  // roster refresh, and "stop mid-thought" can't wait for it to catch up.
-  $('stop-btn').classList.toggle('hidden', !c || c.status === 'offline');
+  // Interrupt and Live Terminal Peek are offered whenever the contact is live.
+  const offline = !c || c.status === 'offline';
+  $('stop-btn').classList.toggle('hidden', offline);
+  $('term-btn').classList.toggle('hidden', offline);
   renderContextGauge(c);   // ── context gauge ── ≥70% only; enabled iff idle
 }
 
@@ -2021,6 +2024,56 @@ function forwardTo(targetId, meta) {
   return 'accepted';
 }
 
+let termGeneration = 0;
+
+function closeTermSheet() {
+  termGeneration++;
+  closeModal($('term-sheet'));
+}
+
+async function loadTermScreen(agentId, gen) {
+  const out = $('term-output');
+  const refresh = /** @type {HTMLButtonElement} */ ($('term-refresh'));
+  if (!out || !refresh) return;
+  refresh.disabled = true;
+  try {
+    const res = await boundedJSON('/api/screen?agent=' + encodeURIComponent(agentId));
+    if (gen !== termGeneration || $('term-sheet').classList.contains('hidden')) return;
+    const data = res && res.response && res.response.ok ? res.data : null;
+    if (!data || typeof data.screen !== 'string') {
+      out.textContent = 'Couldn’t load terminal snapshot.';
+      return;
+    }
+    const label = [data.name || threadName(agentId) || 'Terminal', data.provider].filter(Boolean).join(' · ');
+    $('term-title').textContent = label;
+    out.textContent = data.screen.trim() ? data.screen : '(no terminal output captured yet)';
+    out.scrollTop = out.scrollHeight;
+  } finally {
+    if (gen === termGeneration) refresh.disabled = false;
+  }
+}
+
+function openTermSheet() {
+  if (!state.selected || isRoomId(state.selected)) return;
+  const agentId = state.selected;
+  const c = state.contacts.find((x) => x.id === agentId);
+  const label = [(c && c.name) || 'Terminal', c && c.provider].filter(Boolean).join(' · ');
+  $('term-title').textContent = label;
+  $('term-output').textContent = 'Loading terminal…';
+  const gen = ++termGeneration;
+  openModal($('term-sheet'), $('term-refresh') || $('term-close'));
+  void loadTermScreen(agentId, gen);
+}
+
+$('term-btn').addEventListener('click', openTermSheet);
+$('term-refresh').addEventListener('click', () => {
+  if (!state.selected || isRoomId(state.selected)) return;
+  const gen = ++termGeneration;
+  void loadTermScreen(state.selected, gen);
+});
+$('term-close').addEventListener('click', closeTermSheet);
+$('term-backdrop').addEventListener('click', closeTermSheet);
+
 $('forward-close').addEventListener('click', closeForwardSheet);
 $('forward-backdrop').addEventListener('click', closeForwardSheet);
 
@@ -2273,7 +2326,7 @@ $('action-sheet').addEventListener('click', (e) => {
   closeActionSheet();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { closeActionSheet(); closeForwardSheet(); }
+  if (e.key === 'Escape') { closeActionSheet(); closeForwardSheet(); closeTermSheet(); }
 });
 
 /* Send an emoji reaction. The badge itself arrives via the daemon's echoed

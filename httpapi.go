@@ -65,6 +65,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		// until now only /local/contacts told the truth.
 		Transport string `json:"transport,omitempty"`
 		Flavor    string `json:"transport_flavor,omitempty"`
+		Provider  string `json:"provider,omitempty"`
 		// ContextPct is the agent's context-window usage, 0–100, derived passively
 		// from its session-JSONL usage line (context.go). Omitted (omitempty) when
 		// unknown — no usage parsed yet, or a sessionless agent — so the phone hides
@@ -83,7 +84,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	items := []item{}
 	for _, c := range registry.Roster() {
 		hr, ls := deriveRouteHealth(c)
-		items = append(items, item{c.ID, c.Name, c.Directory, c.Status, c.Health, c.PromptOpen, c.Away, c.Fields, c.Transport, c.TransportFlavor, contextPct(c.ContextTokens, c.ContextModel), hr, ls})
+		items = append(items, item{c.ID, c.Name, c.Directory, c.Status, c.Health, c.PromptOpen, c.Away, c.Fields, c.Transport, c.TransportFlavor, c.Provider, contextPct(c.ContextTokens, c.ContextModel), hr, ls})
 	}
 	// Clocks for phone-side presence truth (round 4): the phone compares `now`
 	// to its own clock and its last-contact timestamp to distinguish "my
@@ -103,6 +104,33 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp["wake_from"], resp["wake_to"] = from, to
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleScreen returns a read-only snapshot of an agent's live terminal tail
+// (captured via the contact's Transport — attested screen_tail for remote
+// Emacs agents, capture-pane for tmux agents).
+func handleScreen(w http.ResponseWriter, r *http.Request) {
+	agentID := strings.TrimSpace(r.URL.Query().Get("agent"))
+	if agentID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing-agent"})
+		return
+	}
+	c := registry.Resolve(agentID)
+	if c == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown-agent"})
+		return
+	}
+	screen := ""
+	if c.Status == "live" {
+		screen = transportFor(c).Capture(c)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agent":    c.ID,
+		"name":     c.Name,
+		"status":   c.Status,
+		"provider": c.Provider,
+		"screen":   screen,
+	})
 }
 
 // handleHistory returns stored events newer than ?since=N.
