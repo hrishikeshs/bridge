@@ -720,6 +720,7 @@ header {
 .msg.pending.failed { outline: 1px solid var(--danger); }
 .msg.pending.failed .mstate { color: var(--danger); }
 .msg.pending.queued .mstate { opacity: 0.8; }
+.msg.agent-status.failed { color: var(--danger); }
 
 .retry {
   display: inline-block;

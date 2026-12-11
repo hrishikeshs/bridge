@@ -57,13 +57,13 @@ interface Room {
     client-only PendingMsg/MessageLike shapes). */
 interface BridgeEvent {
   /** Every STORED event carries id+ts; only the transient 'typing' frame
-      (EmitTyping marshals just {type,agent,name}) arrives without them. */
+      (EmitTyping marshals {type,agent,name,active}) arrives without them. */
   id?: number;
   type:
     | 'reply' | 'mention' | 'sent' | 'peer' | 'connected'
     | 'attention' | 'attention-clear' | 'approved' | 'compacted'
     | 'mystatus' | 'reaction' | 'status' | 'typing' | 'paper'
-    | 'interrupted' | 'plugin';
+    | 'interrupted' | 'agent-status' | 'plugin';
   agent: string;
   name?: string;
   text?: string;
@@ -75,6 +75,8 @@ interface BridgeEvent {
   /** 'sent' events: the quoted bubble this reply was composed against. */
   quote_name?: string;
   quote_excerpt?: string;
+  /** Transient typing lifecycle. Absent means a legacy six-second pulse. */
+  active?: boolean;
 }
 
 /** An outbox / local-echo message (client-only; persisted to localStorage). */
@@ -130,6 +132,7 @@ interface State {
   lastSeen: { [contactId: string]: number };
   source: EventSource | null;
   typing: Map<string, number>;
+  activeTurns: Set<string>;
   connected: boolean;
   pending: PendingMsg[];
   guidance: { agent: string; until: number } | null;

@@ -189,6 +189,7 @@ func pollReplies(c *Contact) {
 		tailsDirty = true // persist the advance so a restart resumes here (4b)
 	}
 	if len(texts) > 0 {
+		EmitTypingStop(c.ID, c.Name)
 		registry.SetHealth(c.ID, "ok")
 		for _, t := range texts {
 			Emit("reply", c.ID, c.Name, t)

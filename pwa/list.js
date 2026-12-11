@@ -307,18 +307,18 @@ function avatarColor(name) {
   return 'linear-gradient(135deg, hsl(' + hue + ' 52% 50%), hsl(' + hue + ' 56% 34%))';
 }
 
-// The one-line row preview. Precedence per the charter: live typing → open
-// prompt → away status (only when nothing is unread) → newest message → the
+// The one-line row preview. Precedence per the charter: open prompt / blocked
+// delivery → live typing → away status (only when nothing is unread) → newest message → the
 // contact's directory / a placeholder. The away line stands in for an already-
 // read history, but a fresh reply must never hide behind a stale status — so
 // unread previews win (spec).
 /** @param {Contact} contact */
 function previewFor(contact) {
   const id = contact.id;
-  if ((state.typing.get(id) || 0) > Date.now()) return { text: 'typing…', cls: 'typing' };
   if (contactNeedsAttention(contact)) return { text: '🔔 needs your approval', cls: 'alert' };
   const hold = routeHold(contact);
   if (hold) return { text: '⚠ ' + hold, cls: 'alert' };   // route-health: mail queued + blocked
+  if ((state.typing.get(id) || 0) > Date.now()) return { text: 'typing…', cls: 'typing' };
   if (contact.away && unreadCount(id) === 0) return { text: '💬 ' + contact.away, cls: 'away' };
   const item = newestMessage(id);
   if (!item) return { text: contact.directory || 'no messages yet', cls: 'muted' };

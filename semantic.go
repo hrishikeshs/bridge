@@ -183,7 +183,9 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 	switch ev.Type {
 	case SemanticEventAgentMessage:
 		if text := strings.TrimSpace(stripControl(ev.Text)); text != "" {
-			registry.SetHealth(c.ID, "ok")
+			// Agent-message items may be intermediate commentary within a Codex
+			// turn. The authoritative turn/completed status owns activity stop;
+			// ending here would make the phone look idle while tools still run.
 			_, fresh := emitEventOnce(Event{
 				Type: "reply", Agent: c.ID, Name: c.Name, Text: text,
 				SourceID: semanticEventSourceID(c.ID, ev.ID),
@@ -199,8 +201,10 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 			registry.SetHealth(c.ID, "working")
 			EmitTyping(c.ID, c.Name)
 		case "idle", "completed":
+			EmitTypingStop(c.ID, c.Name)
 			registry.SetHealth(c.ID, "ok")
 		case "interrupted", "failed", "declined":
+			EmitTypingStop(c.ID, c.Name)
 			registry.SetHealth(c.ID, "ok")
 			emitEventOnce(Event{
 				Type: "agent-status", Agent: c.ID, Name: c.Name, Text: ev.Status,
@@ -250,6 +254,11 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 	case SemanticEventApprovalResolved:
 		if resolveSemanticApproval(c.ID, ev.RequestID) {
 			registry.SetPrompt(c.ID, false)
+			// The approval resolves inside the same Codex turn. Reassert working
+			// so roster reconciliation and the phone's activity indicator do not
+			// falsely show idle while the approved command resumes.
+			registry.SetHealth(c.ID, "working")
+			EmitTyping(c.ID, c.Name)
 			Emit("attention-clear", c.ID, c.Name, "")
 			clearAttnPush(c.ID, c.Name)
 			return true

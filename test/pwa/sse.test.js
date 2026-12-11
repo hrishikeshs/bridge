@@ -11,6 +11,50 @@ const { loadApp } = require('./harness');
 
 const PROMPT = 'Claude wants to run a command\n❯ 1. Yes\n  3. No, and tell Claude what to do differently';
 
+test('explicit agent activity lasts for the turn and stops immediately', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+
+  await h.sse({ type: 'typing', agent: 'vint', name: 'vint', active: true });
+  assert.ok(h.qs('#feed .msg.typing'), 'animated activity bubble appears');
+  assert.match(h.$('thread-status').textContent, /working/);
+
+  await h.tick(8000); // legacy one-shot indicators expired after six seconds
+  assert.ok(h.qs('#feed .msg.typing'), 'explicit turn activity survives the legacy pulse timeout');
+
+  await h.sse({ id: 100, type: 'reply', agent: 'vint', name: 'vint', text: 'still checking', ts: '2026-07-07T10:00:00Z' });
+  assert.ok(h.qs('#feed .msg.typing'), 'intermediate Codex commentary does not end the turn');
+
+  await h.sse({ type: 'typing', agent: 'vint', name: 'vint', active: false });
+  assert.equal(h.qs('#feed .msg.typing'), null, 'stop frame removes the indicator immediately');
+  assert.doesNotMatch(h.$('thread-status').textContent, /working/);
+});
+
+test('roster working state restores activity after a PWA reconnect', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('ludwig'); // default roster: health=working
+
+  assert.ok(h.qs('#feed .msg.typing'), 'authoritative roster restored the working bubble');
+  assert.match(h.$('thread-status').textContent, /working/);
+});
+
+test('approval UI outranks activity and activity resumes after resolution', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+
+  await h.sse({ type: 'typing', agent: 'vint', name: 'vint', active: true });
+  await h.sse({ id: 100, type: 'attention', agent: 'vint', name: 'vint', text: PROMPT });
+  assert.equal(h.qs('#feed .msg.typing'), null, 'working dots do not compete with approval');
+  assert.match(h.$('thread-status').textContent, /waiting on you/);
+
+  await h.sse({ id: 101, type: 'attention-clear', agent: 'vint', name: 'vint', text: '' });
+  assert.ok(h.qs('#feed .msg.typing'), 'same active turn becomes visible after approval resolves');
+  assert.match(h.$('thread-status').textContent, /working/);
+});
+
 test("'attention' frame raises the live approval card", async (t) => {
   const h = await loadApp();
   t.after(() => h.teardown());
@@ -112,6 +156,19 @@ test("'reply' appends a message bubble", async (t) => {
   const after = h.qsa('#feed .msg.reply');
   assert.equal(after.length, before + 1, 'one reply bubble added');
   assert.match(after[after.length - 1].textContent, /on it — pushing now/);
+});
+
+test("terminal agent status stops activity and renders a human outcome", async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+
+  await h.sse({ type: 'typing', agent: 'vint', name: 'vint', active: true });
+  await h.sse({ id: 100, type: 'agent-status', agent: 'vint', name: 'vint', text: 'failed', ts: '2026-07-07T10:00:00Z' });
+
+  assert.equal(h.qs('#feed .msg.typing'), null);
+  assert.match(h.qs('#feed .agent-status').textContent, /turn failed/);
+  assert.doesNotMatch(h.$('thread-status').textContent, /working/);
 });
 
 test("'reaction' folds onto the target bubble — no new message", async (t) => {

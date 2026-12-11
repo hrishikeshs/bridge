@@ -179,10 +179,25 @@ func emitEventOnce(ev Event) (Event, bool) {
 	return ev, true
 }
 
-// EmitTyping broadcasts an ephemeral typing indicator for a contact. Transient
-// events carry no id and are never stored, so reconnect cursors are unaffected.
+// EmitTyping broadcasts the start/continuation of an agent's active turn.
+// Transient events carry no id and are never stored, so reconnect cursors are
+// unaffected. The explicit active bit lets modern clients keep the indicator
+// alive for the turn instead of guessing from a one-shot six-second pulse.
 func EmitTyping(agent, name string) {
-	payload, _ := json.Marshal(map[string]string{"type": "typing", "agent": agent, "name": name})
+	emitTypingState(agent, name, true)
+}
+
+// EmitTypingStop ends the transient activity indicator immediately. A client
+// still keeps a bounded fail-safe in case this frame is lost, and its periodic
+// roster refresh reconciles against Contact.Health.
+func EmitTypingStop(agent, name string) {
+	emitTypingState(agent, name, false)
+}
+
+func emitTypingState(agent, name string, active bool) {
+	payload, _ := json.Marshal(map[string]any{
+		"type": "typing", "agent": agent, "name": name, "active": active,
+	})
 	broadcast(fmt.Sprintf("data: %s\n\n", payload))
 }
 

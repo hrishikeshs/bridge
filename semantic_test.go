@@ -720,6 +720,83 @@ func TestSemanticTerminalStatusRetryAfterAmbiguousResponseIsIdempotent(t *testin
 	}
 }
 
+func TestSemanticWorkingLifecycleBroadcastsExplicitActivity(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{
+		contacts: map[string]*Contact{}, mailbox: map[string][]MailMessage{}, flushing: map[string]bool{},
+	}
+	const contactID = "activity-contact"
+	registry.contacts[contactID] = &Contact{ID: contactID, Name: "wise-deer", Status: "live", Health: "ok"}
+	eventsMu.Lock()
+	oldEvents, oldCounter, oldAppends := events, eventCounter, historyAppends
+	events, eventCounter, historyAppends = nil, 0, 0
+	eventsMu.Unlock()
+	client := &sseClient{ch: make(chan string, 4)}
+	addSSEClient(client)
+	t.Cleanup(func() {
+		removeSSEClient(client)
+		registry = oldRegistry
+		eventsMu.Lock()
+		events, eventCounter, historyAppends = oldEvents, oldCounter, oldAppends
+		eventsMu.Unlock()
+	})
+
+	assertActivity := func(want bool) {
+		t.Helper()
+		select {
+		case frame := <-client.ch:
+			data := strings.TrimSpace(strings.TrimPrefix(frame, "data: "))
+			var payload struct {
+				Type   string `json:"type"`
+				Agent  string `json:"agent"`
+				Active bool   `json:"active"`
+			}
+			if err := json.Unmarshal([]byte(data), &payload); err != nil {
+				t.Fatalf("decode activity frame: %v (%q)", err, frame)
+			}
+			if payload.Type != "typing" || payload.Agent != contactID || payload.Active != want {
+				t.Fatalf("activity frame = %#v, want typing/%s/%v", payload, contactID, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for active=%v frame", want)
+		}
+	}
+
+	c := registry.Resolve(contactID)
+	if !applySemanticEvent(c, SemanticEvent{Type: SemanticEventStatus, Status: "working"}) {
+		t.Fatal("working status was not accepted")
+	}
+	assertActivity(true)
+	if got := registry.Resolve(contactID).Health; got != "working" {
+		t.Fatalf("health after start = %q, want working", got)
+	}
+	if !applySemanticEvent(c, SemanticEvent{
+		ID: "commentary-1", Type: SemanticEventAgentMessage, Text: "still checking",
+	}) {
+		t.Fatal("intermediate agent message was not accepted")
+	}
+	select {
+	case frame := <-client.ch:
+		if !strings.Contains(frame, `"type":"reply"`) {
+			t.Fatalf("intermediate frame = %q, want reply", frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for intermediate reply")
+	}
+	if got := registry.Resolve(contactID).Health; got != "working" {
+		t.Fatalf("intermediate commentary changed health to %q, want working", got)
+	}
+
+	if !applySemanticEvent(c, SemanticEvent{Type: SemanticEventStatus, Status: "completed"}) {
+		t.Fatal("completed status was not accepted")
+	}
+	assertActivity(false)
+	if got := registry.Resolve(contactID).Health; got != "ok" {
+		t.Fatalf("health after stop = %q, want ok", got)
+	}
+}
+
 func TestSemanticEventsRejectContactOutsideLease(t *testing.T) {
 	oldRegistry := registry
 	registry = &Registry{

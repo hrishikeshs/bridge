@@ -130,6 +130,7 @@ export { currentWallpaper } from './appearance.js';
 
 const HEALTH_LABELS = { working: 'working', prompt: 'waiting on you', offline: 'offline' };
 const STATE_GLYPH = { sending: '🕐', sent: '✓', failed: '⚠️', queued: '📮' };
+const STATE_LABEL = { sending: 'sending', sent: 'sent', failed: 'not sent', queued: 'waiting' };
 const MAX_MESSAGE_BYTES = 4000; // server.go maxMessageLength — UTF-8 bytes, not JS characters
 const GET_TIMEOUT_MS = 10000;
 
@@ -181,6 +182,11 @@ const REACTIONS = ['👍', '❤️', '😂', '🎉', '👀', '🚀'];
 // FULL history, so an approval card resolved far below the fold still collapses
 // (perf round, 2026-07-06).
 const FEED_WINDOW = 60;
+const LEGACY_TYPING_MS = 6000;
+// Explicit activity is reconciled from /api/status every 30s. This longer
+// bound is only a crash/lost-stop fail-safe; healthy turns end immediately on
+// the server's active:false frame or reply.
+const ACTIVE_TYPING_MS = 10 * 60 * 1000;
 
 // Exported: the peeled feature modules read live app state through this object
 // (screensaver: state.view; context-gauge: state.contacts/selected/view).
@@ -204,6 +210,7 @@ export const state = {
   lastSeen: readStoredJSON('lastSeen', {}, (v) => !!v && typeof v === 'object' && !Array.isArray(v)),
   source: null,          // EventSource
   typing: new Map(),     // contact id -> expiry ms; fed by transient events
+  activeTurns: new Set(),// contact ids with explicit lifecycle (not legacy pulses)
   connected: false,      // SSE open / last request reached the bridge
   pending: [],           // local echoes + outbox (see loadPending)
   guidance: null,        // {agent, until} — a No was tapped; next message is the "do this instead"
@@ -262,6 +269,25 @@ setInterval(() => {                 // expire stale typing bubbles
   if (changed) { renderFeed(); renderList(); }
 }, 2000);
 
+// Reconcile transient activity against the authoritative roster after startup
+// and every status poll. Prompt health preserves an existing active turn (the
+// turn is paused for approval); idle/offline removes it.
+function reconcileTypingFromRoster() {
+  const live = new Set(state.contacts.map((c) => c.id));
+  const until = Date.now() + ACTIVE_TYPING_MS;
+  for (const c of state.contacts) {
+    if (c.status !== 'offline' && c.health === 'working') {
+      state.typing.set(c.id, until);
+      if (c.transport_flavor === 'codex') state.activeTurns.add(c.id);
+    } else if (c.health !== 'prompt') {
+      state.typing.delete(c.id);
+      state.activeTurns.delete(c.id);
+    }
+  }
+  for (const id of state.typing.keys()) if (!live.has(id)) state.typing.delete(id);
+  for (const id of state.activeTurns) if (!live.has(id)) state.activeTurns.delete(id);
+}
+
 /* ---------- bootstrap ---------- */
 
 async function runInit() {
@@ -287,6 +313,7 @@ async function runInit() {
   state.contacts = data.contacts || [];
   state.rooms = data.rooms || [];
   state.myStatus = data.my_status || '';
+  reconcileTypingFromRoster();
   noteServerClocks(data);
   setConnected(true);
   clearTimeout(offlineRetryTimer);
@@ -498,6 +525,7 @@ async function refreshStatus() {
   state.contacts = data.contacts || [];
   state.rooms = data.rooms || [];
   state.myStatus = data.my_status || '';
+  reconcileTypingFromRoster();
   noteServerClocks(data);
   setConnected(true);
   // A contact that just came back to life can receive its queued messages.
@@ -582,9 +610,27 @@ function connectEvents() {
     try { event = JSON.parse(msg.data); } catch (_) { return; }
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     if (event.type === 'typing') {          // transient: never stored
-      state.typing.set(event.agent, Date.now() + 6000);
+      const explicit = typeof event.active === 'boolean';
+      const active = event.active !== false;
+      if (active) {
+        state.typing.set(event.agent, Date.now() +
+          (explicit ? ACTIVE_TYPING_MS : LEGACY_TYPING_MS));
+        if (explicit) state.activeTurns.add(event.agent);
+      } else {
+        state.typing.delete(event.agent);
+        state.activeTurns.delete(event.agent);
+      }
+      // Explicit lifecycle frames are newer than the last 30s roster snapshot,
+      // so reflect them in the header immediately. Legacy pulse-only daemons
+      // retain their old six-second behavior without rewriting health.
+      if (explicit) {
+        const c = state.contacts.find((x) => x.id === event.agent);
+        if (c && active) c.health = 'working';
+        else if (c && c.health === 'working') c.health = 'ok';
+      }
       renderFeed();
       renderList();          // surface "typing…" in the contact's row preview
+      if (state.view === 'thread' && state.selected === event.agent) updateThreadHeader();
       return;
     }
     const added = ingest(event);
@@ -653,8 +699,17 @@ function ingest(event) {
     const c = state.contacts.find((x) => x.id === event.agent);
     if (c) c.attention = false;
   }
-  if (event.type === 'reply' || event.type === 'mention') {
-    state.typing.delete(event.agent);   // the reply arrived; stop the dots
+  if ((event.type === 'reply' || event.type === 'mention') &&
+      !state.activeTurns.has(event.agent)) {
+    // Claude/tmux uses legacy pulses and a visible reply is terminal. Codex
+    // can emit intermediate commentary; its explicit turn lifecycle owns stop.
+    state.typing.delete(event.agent);
+  }
+  if (event.type === 'agent-status' || event.type === 'interrupted') {
+    state.typing.delete(event.agent);
+    state.activeTurns.delete(event.agent);
+    const c = state.contacts.find((x) => x.id === event.agent);
+    if (c && c.health === 'working') c.health = 'ok';
   }
   return true;
 }
@@ -1065,6 +1120,8 @@ function renderFeed() {
   for (const [id, until] of state.typing) {
     if (until < now) continue;
     if (state.selected !== id) continue;
+    const contact = state.contacts.find((c) => c.id === id);
+    if (contactNeedsAttention(contact)) continue;
     feed.appendChild(typingBubble(contactName(id) || 'contact'));
   }
   if (stick) feed.scrollTop = feed.scrollHeight;
@@ -1185,6 +1242,14 @@ function renderEvent(event, resolution) {
   } else if (event.type === 'interrupted') {
     el.className = 'msg system';
     el.textContent = '⏹ interrupted' + (localTime(event.ts) ? ' · ' + localTime(event.ts) : '');
+  } else if (event.type === 'agent-status') {
+    el.className = 'msg system agent-status ' + (event.text || 'ended');
+    const label = {
+      failed: '⚠️ turn failed',
+      declined: '⏹ turn declined',
+      interrupted: '⏹ interrupted',
+    }[event.text] || 'turn ended · ' + (event.text || 'unknown');
+    el.textContent = label + (localTime(event.ts) ? ' · ' + localTime(event.ts) : '');
   } else {
     el.className = 'msg system';
     el.textContent = (event.name || '') + ' · ' + event.type +
@@ -1244,7 +1309,8 @@ function renderPending(msg) {
   const w = who('you → ' + msg.name);
   const badge = document.createElement('span');
   badge.className = 'mstate';
-  badge.textContent = ' ' + (STATE_GLYPH[msg.mstate] || '');
+  badge.textContent = ' ' + (STATE_GLYPH[msg.mstate] || '') + ' ' +
+    (STATE_LABEL[msg.mstate] || msg.mstate);
   w.appendChild(badge);
   el.appendChild(w);
   if (msg.quote && (msg.quote.name || msg.quote.excerpt)) {

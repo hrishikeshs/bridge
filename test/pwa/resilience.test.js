@@ -264,6 +264,18 @@ test('online storage failure also keeps the message in the composer', async (t) 
   assert.match(h.$('app-toast').textContent, /kept in composer/);
 });
 
+test('outgoing delivery state is named instead of shown as a mystery glyph', async (t) => {
+  const h = await loadApp({ handlers: { '/api/send': { status: 409, body: { error: 'offline' } } } });
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+
+  h.$('msg-input').value = 'hold this for later';
+  await h.click('send-btn');
+  const state = h.qs('#feed .msg.pending.queued .mstate');
+  assert.ok(state);
+  assert.match(state.textContent, /waiting/);
+});
+
 test('composer focus preserves keyboard access to every primary control', async (t) => {
   const h = await loadApp();
   t.after(() => h.teardown());
