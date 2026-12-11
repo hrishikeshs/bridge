@@ -77,6 +77,8 @@ func handleLocal(w http.ResponseWriter, r *http.Request) {
 		handleTransportHello(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/attest":
 		handleTransportAttest(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/activity":
+		handleTransportActivity(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/local/transport/mail":
 		handleTransportMail(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/ack":

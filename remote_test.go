@@ -7,11 +7,115 @@ package main
 // (wall-clock dependent), not a unit test's.
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
+
+func TestRemoteActivityLifecycleIsMonotonic(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{
+		contacts: map[string]*Contact{}, mailbox: map[string][]MailMessage{}, flushing: map[string]bool{},
+	}
+	const (
+		contactID = "remote-activity-contact"
+		lease     = "remote-activity-lease"
+	)
+	registry.contacts[contactID] = &Contact{
+		ID: contactID, Name: "wise-deer", Status: "live", Health: "ok", Transport: "remote",
+	}
+	remoteMu.Lock()
+	remoteLeases[lease] = &remoteLease{
+		token: lease, lastSeen: time.Now(), agents: map[string]bool{contactID: true},
+		states: map[string]remoteState{},
+	}
+	remoteLeaseByContact[contactID] = lease
+	remoteMu.Unlock()
+	client := &sseClient{ch: make(chan string, 4)}
+	addSSEClient(client)
+	t.Cleanup(func() {
+		removeSSEClient(client)
+		registry = oldRegistry
+		remoteMu.Lock()
+		remoteDeleteLeaseLocked(lease)
+		remoteMu.Unlock()
+	})
+
+	post := func(body map[string]any) *httptest.ResponseRecorder {
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		handleTransportActivity(recorder,
+			httptest.NewRequest(http.MethodPost, "/local/transport/activity", bytes.NewReader(data)))
+		return recorder
+	}
+
+	start := post(map[string]any{
+		"lease": lease, "id": contactID, "active": true, "turn_id": "turn-1", "seq": 1,
+	})
+	if start.Code != http.StatusOK || registry.Resolve(contactID).Health != "working" {
+		t.Fatalf("start = %d health=%q", start.Code, registry.Resolve(contactID).Health)
+	}
+	select {
+	case frame := <-client.ch:
+		if !bytes.Contains([]byte(frame), []byte(`"active":true`)) {
+			t.Fatalf("start frame = %q", frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing activity-start SSE frame")
+	}
+
+	stop := post(map[string]any{
+		"lease": lease, "id": contactID, "active": false, "turn_id": "turn-1", "seq": 2,
+	})
+	if stop.Code != http.StatusOK || registry.Resolve(contactID).Health != "ok" {
+		t.Fatalf("stop = %d health=%q", stop.Code, registry.Resolve(contactID).Health)
+	}
+	select {
+	case frame := <-client.ch:
+		if !bytes.Contains([]byte(frame), []byte(`"active":false`)) {
+			t.Fatalf("stop frame = %q", frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing activity-stop SSE frame")
+	}
+
+	// A delayed task-start callback must not resurrect a completed turn.
+	replayed := post(map[string]any{
+		"lease": lease, "id": contactID, "active": true, "turn_id": "turn-1", "seq": 1,
+	})
+	if replayed.Code != http.StatusOK || registry.Resolve(contactID).Health != "ok" {
+		t.Fatalf("replay = %d health=%q", replayed.Code, registry.Resolve(contactID).Health)
+	}
+	select {
+	case frame := <-client.ch:
+		t.Fatalf("stale activity unexpectedly broadcast %q", frame)
+	default:
+	}
+
+	// Ordinary attestation updates terminal state without erasing ordering.
+	attestBody := []byte(`{"lease":"remote-activity-lease","states":[{"id":"remote-activity-contact","ready":true,"prompt_open":false,"screen_tail":"ready"}]}`)
+	attest := httptest.NewRecorder()
+	handleTransportAttest(attest,
+		httptest.NewRequest(http.MethodPost, "/local/transport/attest", bytes.NewReader(attestBody)))
+	if attest.Code != http.StatusOK {
+		t.Fatalf("attest = %d", attest.Code)
+	}
+	remoteMu.Lock()
+	gotSeq := remoteLeases[lease].states[contactID].ActivitySeq
+	remoteMu.Unlock()
+	if gotSeq != 2 {
+		t.Fatalf("activity seq after attest = %d, want 2", gotSeq)
+	}
+}
 
 func TestSanitizeFlavor(t *testing.T) {
 	cases := []struct{ in, want string }{

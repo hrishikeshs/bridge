@@ -39,6 +39,13 @@ type remoteState struct {
 	Ready      bool
 	PromptOpen bool
 	ScreenTail string
+	// ActivitySeq orders provider lifecycle frames emitted by terminal
+	// adapters. Local HTTP callbacks may complete out of order; retaining the
+	// newest sequence on the lease makes an older task_started unable to revive
+	// dots after a newer task_complete already stopped them.
+	ActivitySeq  int64
+	Activity     bool
+	ActivityTurn string
 }
 
 // parkedDelivery is one composed line (or one approval key) waiting for the
@@ -540,11 +547,11 @@ func handleTransportAttest(w http.ResponseWriter, r *http.Request) {
 			continue // only agents this lease hosts
 		}
 		tail := clampScreenTail(s.ScreenTail)
-		l.states[s.ID] = remoteState{
-			Ready:      s.Ready,
-			PromptOpen: s.PromptOpen,
-			ScreenTail: tail,
-		}
+		state := l.states[s.ID]
+		state.Ready = s.Ready
+		state.PromptOpen = s.PromptOpen
+		state.ScreenTail = tail
+		l.states[s.ID] = state
 		// The raise is judged by looksLikePrompt on the ATTESTED tail, never by the
 		// client's advisory prompt_open boolean. verifyPrompt (reconcile.go) already
 		// clears remote cards via the SAME two-strike looksLikePrompt(Capture) — and
@@ -582,6 +589,75 @@ func handleTransportAttest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ttl_s": remoteTTLSeconds()})
+}
+
+// handleTransportActivity accepts an authoritative provider-turn transition
+// from a terminal adapter. Claude's daemon-side JSONL tail can infer this
+// state, but Magnus-hosted Codex and Antigravity sessions own their provider
+// transcripts inside Emacs; the adapter is therefore the honest source.
+//
+// Sequence numbers are scoped to the current lease and make asynchronous
+// localhost callbacks monotonic. A stale transition is acknowledged but does
+// not change roster health or broadcast a typing frame.
+func handleTransportActivity(w http.ResponseWriter, r *http.Request) {
+	data, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Lease  string `json:"lease"`
+		ID     string `json:"id"`
+		Active bool   `json:"active"`
+		TurnID string `json:"turn_id"`
+		Seq    int64  `json:"seq"`
+	}
+	if json.Unmarshal(data, &req) != nil || req.Lease == "" || req.ID == "" ||
+		req.TurnID == "" || req.Seq <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad-request"})
+		return
+	}
+
+	remoteMu.Lock()
+	remoteReapLocked()
+	l := remoteLeases[req.Lease]
+	if l == nil || l.stale() {
+		if l != nil {
+			remoteDeleteLeaseLocked(req.Lease)
+		}
+		remoteMu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "lease-expired"})
+		return
+	}
+	if !l.agents[req.ID] {
+		remoteMu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "contact-not-hosted"})
+		return
+	}
+	state := l.states[req.ID]
+	if req.Seq <= state.ActivitySeq {
+		remoteMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": false})
+		return
+	}
+	state.ActivitySeq = req.Seq
+	state.Activity = req.Active
+	state.ActivityTurn = req.TurnID
+	l.states[req.ID] = state
+	remoteMu.Unlock()
+
+	c := registry.Resolve(req.ID)
+	if c == nil || c.Status != "live" || c.Transport != "remote" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "contact-not-live"})
+		return
+	}
+	if req.Active {
+		registry.SetHealth(c.ID, "working")
+		EmitTyping(c.ID, c.Name)
+	} else {
+		EmitTypingStop(c.ID, c.Name)
+		registry.SetHealth(c.ID, "ok")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": true})
 }
 
 // handleTransportMail long-polls a lease's outbox: it returns EVERY currently
