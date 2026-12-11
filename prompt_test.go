@@ -223,3 +223,42 @@ func TestMarkPromptRaiseRefreshNoFlap(t *testing.T) {
 		t.Fatalf("MarkPrompt(unknown) = %v, want promptNoChange", got)
 	}
 }
+
+func TestApprovedPromptSuppressesStaleTailUntilCleanFrame(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{
+		contacts: map[string]*Contact{"c1": {ID: "c1", Name: "wolf", Status: "live", Health: "ok"}},
+		mailbox:  map[string][]MailMessage{},
+		flushing: map[string]bool{},
+	}
+	clearApprovedPromptSuppression("c1")
+	t.Cleanup(func() {
+		clearApprovedPromptSuppression("c1")
+		registry = oldRegistry
+	})
+
+	c := registry.Resolve("c1")
+	raiseOrRefreshPrompt(c, realPromptPane)
+	opened := registry.Resolve("c1")
+	if !opened.PromptOpen || opened.PromptSig == "" {
+		t.Fatalf("initial prompt did not open: %#v", opened)
+	}
+	suppressApprovedPrompt("c1", opened.PromptSig)
+	registry.SetPrompt("c1", false)
+
+	// Magnus-Bridge can keep the answered dialog in its buffer tail for many
+	// attests. That stale evidence must not reopen the card.
+	raiseOrRefreshPrompt(c, realPromptPane)
+	if got := registry.Resolve("c1"); got.PromptOpen {
+		t.Fatal("just-approved stale tail reopened the prompt")
+	}
+
+	// One genuinely clean observation releases the tombstone. A later prompt,
+	// even for the same command, is new work and must raise normally.
+	raiseOrRefreshPrompt(c, "clean idle screen")
+	raiseOrRefreshPrompt(c, realPromptPane)
+	if got := registry.Resolve("c1"); !got.PromptOpen {
+		t.Fatal("same-command prompt did not re-raise after a clean frame")
+	}
+}

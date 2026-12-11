@@ -114,6 +114,70 @@ test('Forward pickers the roster (minus this thread) and sends ↪ from <author>
   assert.match(toast.textContent, /Forwarded to ludwig/);
 });
 
+test('an offline forward is not claimed queued when durable storage fails', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  const bubble = await openThreadWithReply(h);
+  h.es().emitError();
+  await h.flush();
+
+  const proto = Object.getPrototypeOf(h.win.localStorage);
+  const original = proto.setItem;
+  proto.setItem = function (key, value) {
+    if (key === 'outbox') throw new h.win.DOMException('quota', 'QuotaExceededError');
+    return original.call(this, key, value);
+  };
+  t.after(() => { proto.setItem = original; });
+
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  await h.click('action-forward');
+  const ludwig = h.qsa('#forward-list .forward-row').find((r) =>
+    r.querySelector('.forward-row-name').textContent === 'ludwig');
+  await h.click(ludwig);
+
+  assert.equal(h.callsTo('/api/send').length, 0, 'volatile forward was not sent or pretended queued');
+  assert.match(h.$('app-toast').textContent, /not sent/);
+});
+
+test('an online forward is not sent without a durable retry copy', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  const bubble = await openThreadWithReply(h);
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  await h.click('action-forward');
+  const proto = Object.getPrototypeOf(h.win.localStorage);
+  const original = proto.setItem;
+  proto.setItem = function (key, value) {
+    if (key === 'outbox') throw new h.win.DOMException('quota', 'QuotaExceededError');
+    return original.call(this, key, value);
+  };
+  t.after(() => { proto.setItem = original; });
+  const ludwig = h.qsa('#forward-list .forward-row').find((r) =>
+    r.querySelector('.forward-row-name').textContent === 'ludwig');
+  await h.click(ludwig);
+  assert.equal(h.callsTo('/api/send').length, 0);
+  assert.match(h.$('app-toast').textContent, /not sent/);
+});
+
+test('forwarding enforces the server byte limit after adding its prefix', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+  await h.sse({ id: 777, type: 'reply', agent: 'vint', name: 'vint', text: 'x'.repeat(4000), ts: '2026-07-10T18:00:00Z' });
+  const bubble = h.qsa('#feed .msg.reply').at(-1);
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  await h.click('action-forward');
+  const ludwig = h.qsa('#forward-list .forward-row').find((r) =>
+    r.querySelector('.forward-row-name').textContent === 'ludwig');
+  await h.click(ludwig);
+
+  assert.equal(h.callsTo('/api/send').length, 0, 'oversized forward never entered the send path');
+  assert.match(h.$('app-toast').textContent, /over 4,000 bytes/);
+});
+
 test('Esc and backdrop dismiss the forward picker without sending', async (t) => {
   const h = await loadApp();
   t.after(() => h.teardown());
@@ -222,4 +286,78 @@ test('two slow taps or a hold do NOT open the reaction sheet', async (t) => {
   assert.equal(h.$('action-sheet').classList.contains('hidden'), false, 'hold opened the sheet');
   assert.equal(h.$('action-copy').classList.contains('hidden'), false, 'menu mode (Copy offered)');
   assert.equal(h.qsa('#action-reactions .action-reaction').length, 0, 'no reactions on a hold');
+});
+
+test('touchcancel clears the long-press timer and tap memory', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  const bubble = await openThreadWithReply(h);
+  const win = h.document.defaultView;
+
+  const start = new win.Event('touchstart', { bubbles: true });
+  start.touches = [{ clientX: 180, clientY: 300 }];
+  bubble.dispatchEvent(start);
+  bubble.dispatchEvent(new win.Event('touchcancel', { bubbles: true }));
+  await h.tick(600);
+
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true,
+    'cancelled OS gesture cannot open a ghost menu');
+  touchTap(h, bubble, 180, 300);
+  await h.flush();
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true,
+    'cancelled touch was not retained as the first half of a double-tap');
+});
+
+test('browser navigation dismisses action and forward surfaces bound to the old thread', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  const bubble = await openThreadWithReply(h);
+
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  await h.click('action-forward');
+  assert.equal(h.$('forward-sheet').classList.contains('hidden'), false, 'forward sheet is open');
+
+  h.win.history.replaceState({}, '', '#/');
+  h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
+  await h.flush();
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true, 'action sheet closed');
+  assert.equal(h.$('forward-sheet').classList.contains('hidden'), true, 'forward sheet closed');
+  assert.equal(h.$('settings-sheet').classList.contains('hidden'), true, 'settings sheet closed');
+  assert.equal(h.$('list-view').classList.contains('hidden'), false, 'navigation reached the list');
+});
+
+test('service-worker navigation dismisses action and forward surfaces', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  let bubble = await openThreadWithReply(h);
+
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), false);
+  await h.swMessage({ type: 'open-contact', contact: 'ludwig' });
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true);
+
+  await h.swMessage({ type: 'open-contact', contact: 'vint' });
+  bubble = h.qs('#feed .msg.reply');
+  h.dispatch('contextmenu', bubble);
+  await h.flush();
+  await h.click('action-forward');
+  assert.equal(h.$('forward-sheet').classList.contains('hidden'), false);
+  await h.swMessage({ type: 'open-contact', contact: 'ludwig' });
+  assert.equal(h.$('forward-sheet').classList.contains('hidden'), true);
+});
+
+test('action menu clamps against asymmetric computed safe-area padding', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  const bubble = await openThreadWithReply(h);
+  h.$('action-sheet').style.padding = '11px 23px 31px 17px';
+  Object.defineProperty(h.$('action-menu'), 'offsetWidth', { configurable: true, value: 100 });
+  Object.defineProperty(h.$('action-menu'), 'offsetHeight', { configurable: true, value: 100 });
+  const ev = new h.win.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 2000, clientY: 2000 });
+  bubble.dispatchEvent(ev);
+  await h.flush();
+  assert.equal(h.$('action-menu').style.left, '893px', 'right notch inset participates in clamping');
+  assert.equal(h.$('action-menu').style.top, '629px', 'bottom safe inset participates in clamping');
 });

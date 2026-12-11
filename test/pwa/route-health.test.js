@@ -22,7 +22,7 @@ const status = {
     { id: 'b', name: 'busy-agent', status: 'live', health: 'working', hold_reason: 'busy' },
     { id: 'c', name: 'stale-agent', status: 'live', health: 'ok', hold_reason: 'stale', last_seen_s: 720 },
     { id: 'd', name: 'healthy-agent', status: 'live', health: 'ok' },
-    { id: 'e', name: 'prompt-agent', status: 'live', health: 'prompt' },
+    { id: 'e', name: 'prompt-agent', status: 'live', health: 'prompt', attention: true },
   ],
   rooms: [{ id: 'room:crew', name: '#crew' }],
   my_status: '',

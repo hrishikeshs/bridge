@@ -527,8 +527,8 @@ func handleTransportAttest(w http.ResponseWriter, r *http.Request) {
 	// takes the registry mutex AND saves to disk, and notifyPush/dispatchPluginEvent
 	// do I/O — all three are forbidden under remoteMu by the load-bearing rule at
 	// the top of this file. So collect here, act below.
-	type promptRaise struct{ id, tail string }
-	var raises []promptRaise
+	type promptObservation struct{ id, tail string }
+	var observations []promptObservation
 	for _, s := range req.States {
 		if !l.agents[s.ID] {
 			continue // only agents this lease hosts
@@ -545,9 +545,10 @@ func handleTransportAttest(w http.ResponseWriter, r *http.Request) {
 		// raise and clear MUST share one judge, or a client whose prompt_open flag
 		// disagreed with what its tail actually shows would flap the card and ring
 		// the phone in a loop. prompt_open stays stored above, but purely advisory.
-		if looksLikePrompt(tail) {
-			raises = append(raises, promptRaise{id: s.ID, tail: tail})
-		}
+		// Observe clean tails too: one clean frame is what releases the
+		// just-approved stale-tail suppression and permits a future prompt with
+		// the same command signature to raise normally.
+		observations = append(observations, promptObservation{id: s.ID, tail: tail})
 	}
 	remoteMu.Unlock()
 
@@ -566,12 +567,12 @@ func handleTransportAttest(w http.ResponseWriter, r *http.Request) {
 	// the approve buttons. No clear path here: verifyPrompt owns the clear.
 	// MUST run after remoteMu is released — the helper touches the registry and
 	// pushes (the load-bearing concurrency rule at the top of this file).
-	for _, pr := range raises {
-		c := registry.Resolve(pr.id)
+	for _, observation := range observations {
+		c := registry.Resolve(observation.id)
 		if c == nil || c.Status != "live" {
 			continue
 		}
-		raiseOrRefreshPrompt(c, pr.tail)
+		raiseOrRefreshPrompt(c, observation.tail)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ttl_s": remoteTTLSeconds()})

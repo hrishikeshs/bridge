@@ -147,6 +147,13 @@ var promptStrikes = map[string]int{}
 // dialog still painting.
 func verifyPrompt(c *Contact) {
 	if !c.PromptOpen {
+		// A terminal approval deliberately closes the card before the old dialog
+		// necessarily disappears from the captured tail. Keep sampling only while
+		// that short-lived tombstone exists, so one clean frame releases it and a
+		// future same-command prompt can raise normally.
+		if hasApprovedPromptSuppression(c.ID) && !looksLikePrompt(transportFor(c).Capture(c)) {
+			clearApprovedPromptSuppression(c.ID)
+		}
 		delete(promptStrikes, c.ID)
 		return
 	}
@@ -168,6 +175,7 @@ func verifyPrompt(c *Contact) {
 		raiseOrRefreshPrompt(c, snap)
 		return
 	}
+	clearApprovedPromptSuppression(c.ID)
 	promptStrikes[c.ID]++
 	if promptStrikes[c.ID] >= 2 {
 		delete(promptStrikes, c.ID)

@@ -139,6 +139,7 @@ interface State {
   wakeNote: { from?: number; to?: number; until: number } | null;
   wired: boolean;
   hydrated: boolean;
+  routeReady: boolean;
   /** Set true after the first /api/status; gates the "Mac was asleep" banner. */
   wakeSeenOnce?: boolean;
 }

@@ -17,7 +17,7 @@
 
 'use strict';
 
-import { $, state, isRoomId, navigateToThread, routeHold } from './app.js';
+import { $, state, isRoomId, navigateToThread, routeHold, contactNeedsAttention } from './app.js';
 import {
   newestMessage, lastActivityMs, myLastSentMs, lastMessageMs, unreadCount,
 } from './messagemath.js';
@@ -49,7 +49,7 @@ function applyFocus(rows) {
   // by Focus — a held route stops producing messages by definition, so recency
   // is exactly the wrong test for it.
   const shown = rows.filter((c) =>
-    c.hold_reason || c.health === 'prompt' || lastMessageMs(c.id) >= cut);
+    c.hold_reason || contactNeedsAttention(c) || lastMessageMs(c.id) >= cut);
   if (shown.length < FOCUS_FLOOR) {
     const byMine = rows.slice().sort((a, b) => myLastSentMs(b.id) - myLastSentMs(a.id));
     for (const c of byMine) {
@@ -71,6 +71,17 @@ export function renderList() {
   // any other row.
   if (!state.contacts.length) {
     list.innerHTML = '';
+    const title = empty.querySelector('.empty-title');
+    const detail = empty.querySelector('p:not(.empty-title)');
+    if (title && detail) {
+      if (state.connected) {
+        title.textContent = 'No conversations yet';
+        detail.innerHTML = 'Tell your Claude:<br><em>“use bridge so we can text”</em>';
+      } else {
+        title.textContent = 'No cached conversations';
+        detail.textContent = 'Reconnect to the Mac to load your conversations.';
+      }
+    }
     empty.classList.remove('hidden');
     updateUnreadTotals();
     return;
@@ -106,11 +117,13 @@ function makeRoomRow(room) {
   const id = room.id;
   const row = document.createElement('button');
   row.className = 'row room';
+  row.dataset.contactId = id;
   row.onclick = () => navigateToThread(id);
 
   const av = document.createElement('span');
   av.className = 'avatar room-avatar';
   av.textContent = '📢';
+  av.setAttribute('aria-hidden', 'true');
   row.appendChild(av);
 
   const main = document.createElement('span');
@@ -151,6 +164,8 @@ function makeRoomRow(room) {
   }
   main.appendChild(bottom);
   row.appendChild(main);
+  row.setAttribute('aria-label', [room.name || '#crew', 'everyone', p.text,
+    n > 0 ? n + ' unread' : ''].filter(Boolean).join(', '));
   return row;
 }
 
@@ -172,21 +187,24 @@ function makeRow(contact) {
   const id = contact.id;
   const offline = contact.status === 'offline';
   const row = document.createElement('button');
+  row.dataset.contactId = id;
   row.className = 'row' + (offline ? ' offline' : '') +
-    (state.attentions.has(id) ? ' attn' : '');
+    (contactNeedsAttention(contact) ? ' attn' : '');
   row.onclick = () => navigateToThread(id);
 
   const av = document.createElement('span');
   av.className = 'avatar';
   av.style.background = avatarColor(contact.name);
   av.textContent = monogram(contact.name);
+  av.setAttribute('aria-hidden', 'true');
   const sdot = document.createElement('span');
   // Route Health L1: a stuck route overrides the health dot — 'stale' (grey,
   // the remote client stopped attesting) or 'held' (amber, mail queued + blocked).
   // Absent hold_reason (healthy, or an older daemon) falls through to the health dot.
   const routeCls = contact.hold_reason === 'stale' ? 'stale'
     : contact.hold_reason ? 'held'
-    : (contact.health || 'ok');
+    : contactNeedsAttention(contact) ? 'prompt'
+    : (contact.health === 'prompt' ? 'ok' : (contact.health || 'ok'));
   sdot.className = 'status-dot ' + (offline ? 'offline' : routeCls);
   av.appendChild(sdot);
   row.appendChild(av);
@@ -245,6 +263,11 @@ function makeRow(contact) {
 
   main.appendChild(bottom);
   row.appendChild(main);
+  const presence = offline ? 'offline'
+    : contactNeedsAttention(contact) ? 'waiting on you'
+    : routeHold(contact) || (contact.health === 'working' ? 'working' : 'live');
+  row.setAttribute('aria-label', [contact.name || 'contact', presence, p.text,
+    n > 0 ? n + ' unread' : ''].filter(Boolean).join(', '));
   return row;
 }
 
@@ -293,7 +316,7 @@ function avatarColor(name) {
 function previewFor(contact) {
   const id = contact.id;
   if ((state.typing.get(id) || 0) > Date.now()) return { text: 'typing…', cls: 'typing' };
-  if (contact.health === 'prompt') return { text: '🔔 needs your approval', cls: 'alert' };
+  if (contactNeedsAttention(contact)) return { text: '🔔 needs your approval', cls: 'alert' };
   const hold = routeHold(contact);
   if (hold) return { text: '⚠ ' + hold, cls: 'alert' };   // route-health: mail queued + blocked
   if (contact.away && unreadCount(id) === 0) return { text: '💬 ' + contact.away, cls: 'away' };

@@ -12,7 +12,7 @@
   --ground: #FAF5EC;        /* page background */
   --surface: #FFFFFF;       /* cards, composer input, raised surfaces */
   --ink: #2B2620;           /* primary text */
-  --dim: #8A8175;           /* secondary text */
+  --dim: #6F675E;           /* secondary text — AA on ground and surface */
   --accent: #4E739F;        /* links, status text, live-dot */
   --resolved: #59805D;      /* resolved / approved / healthy */
   --hairline: #EFE7DA;      /* borders */
@@ -23,12 +23,12 @@
   --in-ink: #2E3A48;
 
   --pill-bg: #F0E8DA;       /* day separator */
-  --pill-ink: #8A8175;
+  --pill-ink: #6F675E;
 
   --badge-bg: #D3653B;      /* unread count */
   --badge-ink: #FFF7F0;
 
-  --attn: #C2552E;          /* attention: row bar + preview + live card */
+  --attn: #AC4429;          /* attention: AA with light text and page ground */
 
   --code-bg: #F7F1E6;       /* command / code block */
   --code-ink: #6B4B2E;
@@ -81,7 +81,7 @@
   --ground: #FFFDF8;
   --surface: #FFFFFF;
   --ink: #22303F;
-  --dim: #75818E;
+  --dim: #66727E;
   --accent: #4C7FB5;
   --resolved: #55875B;
   --hairline: #E9ECEF;
@@ -92,7 +92,7 @@
   --in-ink: #22303F;
 
   --pill-bg: #EEF2F6;
-  --pill-ink: #75818E;
+  --pill-ink: #66727E;
 
   --badge-bg: #C8432B;
   --badge-ink: #FFF6F2;
@@ -240,6 +240,8 @@ body {
   /* One safe-area inset for the whole app, so it survives view swaps and the
      shared banners can sit under the notch above either header. */
   padding-top: env(safe-area-inset-top);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
 }
 
 /* Both views fill the remaining height and lay out as their own column. */
@@ -282,7 +284,6 @@ header {
   border-radius: 50%;
   background: var(--danger);
   margin-left: auto;
-  transition: background 0.3s;
 }
 .dot.on { background: var(--resolved); }
 
@@ -307,7 +308,9 @@ header {
   color: var(--header-dim);
   background: none;
   border: none;
-  padding: 4px 2px;
+  width: 44px;
+  height: 44px;
+  padding: 4px;
 }
 
 /* Focus toggle: a pill by the wordmark. Muted outline when off; accent-filled
@@ -315,7 +318,8 @@ header {
 #focus-btn {
   flex: none;
   font: 600 12px/1 -apple-system, "SF Pro Text", "Segoe UI", sans-serif;
-  padding: 4px 10px;
+  min-height: 44px;
+  padding: 4px 12px;
   border: 1px solid var(--hairline);
   border-radius: 999px;
   background: transparent;
@@ -363,7 +367,9 @@ header {
   border-left: 3px solid transparent;   /* attention accent lives here */
 }
 .row:active { background: var(--hairline); }
-.row.offline { opacity: 0.5; }
+.row.offline .avatar,
+.row.offline .row-time,
+.row.offline .transport-badge { opacity: 0.62; }
 .row.attn { border-left-color: var(--attn); }
 
 .avatar {
@@ -519,6 +525,8 @@ header {
   color: var(--header-ink);
   background: none;
   border: none;
+  width: 44px;
+  height: 44px;
   padding: 0 6px 0 0;
   margin: -4px 0;
 }
@@ -553,6 +561,8 @@ header {
   color: var(--header-dim);
   background: none;
   border: none;
+  width: 44px;
+  height: 44px;
   padding: 4px 6px;
 }
 #stop-btn:active { color: var(--attn); }
@@ -640,7 +650,7 @@ header {
   bottom: calc(env(safe-area-inset-bottom) + 84px);
   transform: translateX(-50%);
   z-index: 80;
-  max-width: 82%;
+  max-width: calc(82% - env(safe-area-inset-left) - env(safe-area-inset-right));
   padding: 10px 16px;
   font-size: 14px;
   line-height: 1.35;
@@ -988,7 +998,7 @@ footer {
 }
 
 #attach-remove {
-  width: 26px; height: 26px;
+  width: 44px; height: 44px;
   font-size: 13px;
   color: var(--ink);
   background: var(--surface);
@@ -997,8 +1007,8 @@ footer {
 }
 
 #attach-btn {
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   flex: none;
   font-size: 18px;
   color: var(--ink);
@@ -1028,8 +1038,8 @@ footer {
 }
 
 #send-btn {
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   flex: none;
   font-size: 18px;
   font-weight: 700;
@@ -1089,6 +1099,8 @@ footer {
   border-top-left-radius: 20px;
   border-top-right-radius: 20px;
   padding: 6px 16px calc(env(safe-area-inset-bottom) + 20px);
+  margin-left: env(safe-area-inset-left);
+  margin-right: env(safe-area-inset-right);
   box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.25);
   max-height: 85%;
   overflow-y: auto;
@@ -1113,13 +1125,16 @@ footer {
   font-size: 20px;
   flex: 1;
 }
-#settings-close {
+#settings-close,
+#forward-close {
   flex: none;
   font-size: 16px;
   font-weight: 600;
   color: var(--accent);
   background: none;
   border: none;
+  min-width: 44px;
+  min-height: 44px;
   padding: 4px 2px;
 }
 .sheet-label {
@@ -1224,7 +1239,7 @@ footer {
 }
 #select-export:disabled { opacity: 0.45; }
 #select-cancel {
-  width: 32px; height: 32px;
+  width: 44px; height: 44px;
   font-size: 15px;
   color: var(--ink);
   background: var(--hairline);
@@ -1301,8 +1316,8 @@ footer {
 }
 #mystatus-clear {
   flex: none;
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
   font-size: 15px;
   color: var(--dim);
   background: none;
@@ -1311,6 +1326,12 @@ footer {
 #mystatus-clear:active { color: var(--ink); }
 
 /* ---- motion (opt-in) ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  .ctx-gauge-fill { transition: none; }
+  .ctx-gauge.ctx-busy .ctx-gauge-fill,
+  .dots i { animation: none; }
+}
 
 @media (prefers-reduced-motion: no-preference) {
   body, header, footer, .row, .msg, .attention, #msg-input,
@@ -1636,7 +1657,7 @@ footer {
 }
 #quote-chip-remove {
   flex: none;
-  width: 26px; height: 26px;
+  width: 44px; height: 44px;
   font-size: 13px;
   color: var(--dim);
   background: none;
@@ -1646,7 +1667,14 @@ footer {
 
 /* ---- long-press action popover (quote + react) ---- */
 
-#action-sheet { position: fixed; inset: 0; z-index: 60; }
+#action-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
 #action-menu {
   position: fixed;                 /* app.js anchors left/top at the press point */
   display: flex;
@@ -1657,8 +1685,22 @@ footer {
   border: 1px solid var(--hairline);
   border-radius: 14px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.28);
+  max-width: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 16px);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 .action-item {
+  min-height: 44px;
   padding: 8px 14px;
   font-size: 15px;
   font-weight: 600;
@@ -1671,7 +1713,7 @@ footer {
 .action-item:active { background: var(--hairline); }
 #action-reactions { display: flex; gap: 4px; }
 .action-reaction {
-  width: 40px; height: 40px;
+  width: 44px; height: 44px;
   font-size: 20px;
   line-height: 1;
   color: var(--ink);

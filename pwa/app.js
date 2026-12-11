@@ -16,7 +16,7 @@
 // shared helpers/state from this core, and this core calls back into them (a
 // benign ESM cycle — every call is deferred to runtime, never eval-time).
 import { armScreensaver, wakeScreensaver, isMomentEvent, initScreensaver } from './screensaver.js';
-import { renderContextGauge } from './context-gauge.js';
+import { renderContextGauge, closeCompactConfirm } from './context-gauge.js';
 // Appearance (theme / scenery / light drift): the module applies the saved
 // look at import time (same startup point as before). The settings sheet's
 // theme/wallpaper/palette setters moved with it into ./settings.js, so the spine
@@ -61,6 +61,62 @@ export { renderList };
 
 export const $ = (id) => document.getElementById(id);   // exported: shared by the feature modules
 
+let activeModal = null;
+const modalReturnFocus = new Map();
+/** @type {HTMLElement[]} */
+let modalInerted = [];
+
+function modalFocusable(modal) {
+  return Array.from(modal.querySelectorAll(
+    'button:not(:disabled), [href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+    .filter((el) => !el.closest('.hidden'));
+}
+
+/** @param {HTMLElement} modal @param {HTMLElement | null} [initial] */
+export function openModal(modal, initial) {
+  if (!modal) return;
+  if (activeModal && activeModal !== modal) closeModal(activeModal);
+  modalReturnFocus.set(modal, /** @type {HTMLElement | null} */ (document.activeElement));
+  modal.classList.remove('hidden');
+  activeModal = modal;
+  const app = $('app');
+  modalInerted = Array.from(app.children)
+    .filter((child) => child !== modal)
+    .map((child) => /** @type {HTMLElement} */ (child));
+  for (const child of modalInerted) child.inert = true;
+  requestAnimationFrame(() => {
+    const target = initial || modalFocusable(modal)[0];
+    if (target) target.focus();
+  });
+}
+
+/** @param {HTMLElement} modal */
+export function closeModal(modal) {
+  if (!modal) return;
+  const wasOpen = !modal.classList.contains('hidden');
+  modal.classList.add('hidden');
+  if (activeModal === modal) activeModal = null;
+  if (!activeModal) {
+    for (const child of modalInerted) child.inert = false;
+    modalInerted = [];
+  }
+  const prior = modalReturnFocus.get(modal);
+  modalReturnFocus.delete(modal);
+  if (wasOpen && prior && document.contains(prior)) prior.focus();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !activeModal) return;
+  const controls = modalFocusable(activeModal);
+  if (!controls.length) { e.preventDefault(); return; }
+  const first = controls[0], last = controls[controls.length - 1];
+  if (e.shiftKey && (document.activeElement === first || !activeModal.contains(document.activeElement))) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && (document.activeElement === last || !activeModal.contains(document.activeElement))) {
+    e.preventDefault(); first.focus();
+  }
+});
+
 // screensaver.js imports currentWallpaper from this core; re-export it from
 // ./appearance.js (its new home) so that import stays byte-identical.
 export { currentWallpaper } from './appearance.js';
@@ -74,6 +130,46 @@ export { currentWallpaper } from './appearance.js';
 
 const HEALTH_LABELS = { working: 'working', prompt: 'waiting on you', offline: 'offline' };
 const STATE_GLYPH = { sending: '🕐', sent: '✓', failed: '⚠️', queued: '📮' };
+const MAX_MESSAGE_BYTES = 4000; // server.go maxMessageLength — UTF-8 bytes, not JS characters
+const GET_TIMEOUT_MS = 10000;
+
+// localStorage is user-controlled and quota-backed. A single truncated JSON
+// value must not brick the whole PWA before pairing/offline recovery can paint.
+/** @param {string} key @param {any} fallback @param {(value:any)=>boolean} [valid] @returns {any} */
+function readStoredJSON(key, fallback, valid) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const value = JSON.parse(raw);
+    if (valid && !valid(value)) throw new Error('wrong storage shape');
+    return value;
+  } catch (_) {
+    try { localStorage.removeItem(key); } catch (_) { /* unavailable storage */ }
+    return fallback;
+  }
+}
+
+/** @param {string} key @returns {string | null} */
+function readStoredText(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+
+/** @param {any} value @returns {boolean} */
+function validEventCache(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const key of ['contacts', 'rooms', 'events', 'reactions']) {
+    if (value[key] !== undefined && !Array.isArray(value[key])) return false;
+  }
+  if (value.reactions && !value.reactions.every((entry) =>
+    Array.isArray(entry) && entry.length === 2 && Array.isArray(entry[1]))) return false;
+  return value.lastEventId === undefined || Number.isFinite(value.lastEventId);
+}
+
+/** @param {any} event @returns {boolean} */
+function validBridgeEvent(event) {
+  return !!event && typeof event === 'object' && Number.isFinite(event.id) &&
+    typeof event.type === 'string';
+}
 
 // The reaction whitelist — kept byte-identical to the daemon's reactionEmoji
 // (httpapi.go), which 400s anything outside it.
@@ -101,11 +197,11 @@ export const state = {
   selectedIds: new Set(),// #34: event ids checked for export (Set<number>)
   view: 'list',          // 'list' (conversation list) | 'thread' (one contact)
   selected: null,        // contact id of the open thread, or null on the list
-  focus: localStorage.getItem('focus') === '1', // list filter: only recent chats
+  focus: readStoredText('focus') === '1', // list filter: only recent chats
   feedWindow: FEED_WINDOW, // newest events the open thread renders (grows on "show earlier")
   myStatus: '',          // the human's away line, delivered to agents on reach-out
   lastEventId: 0,
-  lastSeen: JSON.parse(localStorage.getItem('lastSeen') || '{}'),
+  lastSeen: readStoredJSON('lastSeen', {}, (v) => !!v && typeof v === 'object' && !Array.isArray(v)),
   source: null,          // EventSource
   typing: new Map(),     // contact id -> expiry ms; fed by transient events
   connected: false,      // SSE open / last request reached the bridge
@@ -117,6 +213,7 @@ export const state = {
   wakeNote: null,        // {from,to,until} — transient "Mac was asleep X–Y" banner
   wired: false,          // one-time listeners/intervals installed (init re-runs)
   hydrated: false,       // eventCache replayed into state once (init re-runs)
+  routeReady: false,     // history baseline is established exactly once
 };
 
 /* Outbox: unsent/undelivered messages, persisted so they survive an app
@@ -153,6 +250,8 @@ export function threadName(id) {   // exported: context-gauge.js
 
 let reconnectDelay = 1000;   // capped exponential backoff for SSE
 let reconnectTimer = null;
+let initPromise = null;       // pairing/retry taps share one bootstrap
+let offlineRetryTimer = null; // exactly one offline retry is armed at a time
 
 setInterval(() => {                 // expire stale typing bubbles
   const now = Date.now();
@@ -165,28 +264,40 @@ setInterval(() => {                 // expire stale typing bubbles
 
 /* ---------- bootstrap ---------- */
 
-async function init() {
+async function runInit() {
   // Replay the local cache into state before the first network round-trip, so a
   // warm open paints instantly and loadHistory only has to fetch the delta since
   // the cached cursor. Guarded (once): init re-runs on pairing and the offline
   // retry loop, but the cache must fold in exactly once.
   hydrateCache();
-  const res = await fetch('/api/status').catch(() => null);
+  // Paint a warm cache before a slow or black-holed network request. Network
+  // reconciliation continues in the background.
+  if (state.contacts.length || state.rooms.length || state.events.length) {
+    showApp();
+    if (!state.routeReady) previewCachedRoute();
+  }
+  const result = await boundedJSON('/api/status');
+  const res = result && result.response;
   if (!res) return showOffline();          // unreachable: show cached feed
   if (res.status === 401) return showPairing();
-  const data = await res.json();
+  if (!res.ok) return showOffline();
+  const data = result.data;
+  if (!data || typeof data !== 'object' || !Array.isArray(data.contacts) ||
+      (data.rooms !== undefined && !Array.isArray(data.rooms))) return showOffline();
   state.contacts = data.contacts || [];
   state.rooms = data.rooms || [];
   state.myStatus = data.my_status || '';
   noteServerClocks(data);
   setConnected(true);
+  clearTimeout(offlineRetryTimer);
+  offlineRetryTimer = null;
   showApp();
   await loadHistory();
   // With the roster and history loaded, land on the view named by the URL:
   // the list, or — cold-open from a notification tap (/?contact=<id> or
   // #/c/<id>) — straight into that contact's thread. restoreView validates
   // the id against the roster (a crafted id must not select a real target).
-  restoreView();
+  if (!state.routeReady) restoreView();
   connectEvents();
   // One-time wiring, guarded: init() re-runs (showOffline retry loop, the
   // pair button), and unguarded it stacked a duplicate interval and listener
@@ -241,6 +352,12 @@ async function init() {
   updatePushButton();          // iOS only prompts on a tap, so offer a button
 }
 
+function init() {
+  if (initPromise) return initPromise;
+  initPromise = runInit().finally(() => { initPromise = null; });
+  return initPromise;
+}
+
 /* Server unreachable (laptop asleep, daemon restarting): show the last
    cached conversation read-only, and retry until the bridge is back. The cache
    was already folded in at the top of init(); hydrateCache is idempotent (its
@@ -250,7 +367,30 @@ function showOffline() {
   hydrateCache();
   showApp();
   setConnected(false);
-  setTimeout(init, 5000);
+  clearTimeout(offlineRetryTimer);
+  offlineRetryTimer = setTimeout(() => {
+    offlineRetryTimer = null;
+    init();
+  }, 5000);
+}
+
+/** @param {string} path @returns {Promise<{response:Response,data:any} | null>} */
+async function boundedJSON(path) {
+  const ctrl = new AbortController();
+  let timer;
+  const request = (async () => {
+    try {
+      const response = await fetch(path, { signal: ctrl.signal });
+      const data = response.ok ? await response.json().catch(() => null) : null;
+      return { response, data };
+    } catch (_) { return null; }
+  })();
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => { ctrl.abort(); resolve(null); }, GET_TIMEOUT_MS);
+  });
+  const result = await Promise.race([request, timeout]);
+  clearTimeout(timer);
+  return result;
 }
 
 /* Persist enough to reopen warm AND to fetch only the delta next time:
@@ -283,11 +423,11 @@ function cacheEvents() {
 function hydrateCache() {
   if (state.hydrated) return;
   state.hydrated = true;
-  const cached = JSON.parse(localStorage.getItem('eventCache') || 'null');
+  const cached = readStoredJSON('eventCache', null, validEventCache);
   if (!cached) return;                       // cold start: nothing cached
   state.contacts = cached.contacts || [];
   state.rooms = cached.rooms || [];
-  (cached.events || []).forEach((e) => {
+  (cached.events || []).filter(validBridgeEvent).forEach((e) => {
     // Same reconcile as loadHistory's replay (H10): a cached 'sent' the phone
     // never saw live must still drop its outbox echo, or flushOutbox re-sends it.
     if (ingest(e) && e.type === 'sent') dropPendingEcho(e.agent, e.text, e.client_id);
@@ -308,13 +448,25 @@ function showPairing() {
 function showApp() {
   $('pair-screen').classList.add('hidden');
   $('app').classList.remove('hidden');
-  showList();   // default view; init()/restoreView() may then open a thread
+  // An offline retry must not eject someone from a cached thread every five
+  // seconds. Preserve the current screen; only a cold start defaults to list.
+  if (state.view === 'thread' && state.selected) {
+    $('thread-view').classList.remove('hidden');
+    $('list-view').classList.add('hidden');
+    renderFeed();
+    updateThreadHeader();
+  } else {
+    showList();
+  }
 }
 
 /* ---------- pairing ---------- */
 
 $('pair-btn').addEventListener('click', async () => {
+  const button = /** @type {HTMLButtonElement} */ ($('pair-btn'));
   const code = /** @type {HTMLInputElement} */ ($('pair-code')).value.trim();
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
   const res = await fetch('/api/pair', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -322,21 +474,26 @@ $('pair-btn').addEventListener('click', async () => {
   }).catch(() => null);
   if (res && res.ok) {
     $('pair-error').classList.add('hidden');
-    init();
+    await init();
   } else {
     $('pair-error').classList.remove('hidden');
   }
+  button.disabled = false;
+  button.removeAttribute('aria-busy');
 });
 
 /* ---------- data ---------- */
 
 async function refreshStatus() {
-  const res = await fetch('/api/status').catch(() => null);
+  const result = await boundedJSON('/api/status');
+  const res = result && result.response;
   // A revoked or missing device token is an auth problem, not a dead Mac:
   // route back to pairing instead of showing "unreachable" forever.
   if (res && res.status === 401) return showPairing();
   if (!res || !res.ok) return setConnected(false);
-  const data = await res.json();
+  const data = result.data;
+  if (!data || typeof data !== 'object' || !Array.isArray(data.contacts) ||
+      (data.rooms !== undefined && !Array.isArray(data.rooms))) return setConnected(false);
   const wasOffline = new Map(state.contacts.map((c) => [c.id, c.status === 'offline']));
   state.contacts = data.contacts || [];
   state.rooms = data.rooms || [];
@@ -357,9 +514,11 @@ async function loadHistory() {
   // Fetch only what's newer than the cached cursor — a warm open pulls the
   // delta, not all 500 events. A cold start (no cache) leaves lastEventId at 0,
   // so this naturally becomes since=0, the full history.
-  const res = await fetch('/api/history?since=' + state.lastEventId).catch(() => null);
+  const result = await boundedJSON('/api/history?since=' + state.lastEventId);
+  const res = result && result.response;
   if (!res || !res.ok) return;
-  const data = await res.json();
+  const data = result.data;
+  if (!data || typeof data !== 'object' || !Array.isArray(data.events)) return;
   (data.events || []).forEach((e) => {
     // Reconcile the outbox against the replay exactly like the live path
     // (H10): a 'sent' we never saw live (SSE died mid-send) must still drop
@@ -419,7 +578,9 @@ function connectEvents() {
   };
   source.onmessage = (msg) => {
     state.lastContact = Date.now();   // any frame proves the Mac is reachable
-    const event = JSON.parse(msg.data);
+    let event;
+    try { event = JSON.parse(msg.data); } catch (_) { return; }
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     if (event.type === 'typing') {          // transient: never stored
       state.typing.set(event.agent, Date.now() + 6000);
       renderFeed();
@@ -437,6 +598,11 @@ function connectEvents() {
     if (state.view === 'thread') updateThreadHeader();
     updateAttentionBanner();
     maybeNotify(event);
+    if (added && state.view === 'thread' && event.agent === state.selected &&
+        (event.type === 'reply' || event.type === 'mention' || event.type === 'peer')) {
+      $('message-announcer').textContent = (event.name || 'Agent') + ': ' +
+        (plainPreview(event.text) || 'New message');
+    }
     // #19(b): a new attention card or message must never be eaten by the
     // screensaver — wake the UI (also re-arms the idle countdown).
     if (added && isMomentEvent(event)) wakeScreensaver();
@@ -451,6 +617,7 @@ function scheduleReconnect() {
 
 /** @param {BridgeEvent} event @returns {boolean} — true when the event was pushed to the feed */
 function ingest(event) {
+  if (!validBridgeEvent(event)) return false;
   if (event.id <= state.lastEventId) return false;
   state.lastEventId = event.id;
   // Away statuses are roster state, not thread messages: fold a 'status' into
@@ -479,8 +646,12 @@ function ingest(event) {
   state.events.push(event);
   if (event.type === 'attention') {
     state.attentions.set(event.agent, event);
+    const c = state.contacts.find((x) => x.id === event.agent);
+    if (c) c.attention = true;
   } else if (event.type === 'attention-clear' || event.type === 'approved') {
     state.attentions.delete(event.agent);
+    const c = state.contacts.find((x) => x.id === event.agent);
+    if (c) c.attention = false;
   }
   if (event.type === 'reply' || event.type === 'mention') {
     state.typing.delete(event.agent);   // the reply arrived; stop the dots
@@ -492,7 +663,10 @@ function ingest(event) {
 function setConnected(on) {
   state.connected = !!on;
   // Both view headers carry a connection dot; keep them in lockstep.
-  document.querySelectorAll('.dot').forEach((d) => d.classList.toggle('on', !!on));
+  document.querySelectorAll('.dot').forEach((d) => {
+    d.classList.toggle('on', !!on);
+    d.setAttribute('aria-label', on ? 'Connected' : 'Disconnected');
+  });
   updateBanner();
 }
 
@@ -595,7 +769,10 @@ function updateBanner() {
    the URL (refresh, back/forward). */
 
 function showList() {
+  const leavingThread = state.view === 'thread';
+  const priorTarget = state.selected;
   exitSelectMode();          // #34: leaving the thread abandons the selection
+  clearAttachment();        // a selected photo belongs to exactly one thread
   state.view = 'list';
   state.selected = null;
   document.documentElement.setAttribute('data-view', 'list');   // scenery on
@@ -604,11 +781,19 @@ function showList() {
   renderList();
   updateAttentionBanner();   // hidden on the list — rows carry the signal
   armScreensaver();          // #19(b): the list is the only view with scenery
+  if (leavingThread) requestAnimationFrame(() => {
+    const row = /** @type {HTMLElement | undefined} */ (Array.from(
+      document.querySelectorAll('#contact-list .row'))
+      .find((el) => /** @type {HTMLElement} */ (el).dataset.contactId === priorTarget));
+    (row || $('list-heading')).focus();
+  });
 }
 
 /** @param {string} id */
 function openThread(id) {
+  const enteringThread = state.view !== 'thread' || state.selected !== id;
   exitSelectMode();          // #34: a selection never crosses threads
+  if (state.selected && state.selected !== id) clearAttachment();
   state.view = 'thread';
   state.selected = id;
   document.documentElement.setAttribute('data-view', 'thread');  // scenery off
@@ -634,11 +819,13 @@ function openThread(id) {
   state.quote = null;   // a quote is a reply to THIS thread; don't carry it across
   renderQuoteChip();
   wakeScreensaver();    // #19(b): a thread has no scenery — cancel the idle timer
+  if (enteringThread) requestAnimationFrame(() => $('thread-name').focus());
 }
 
 // Enter a thread and push it onto history, so back pops to the list.
 /** @param {string} id */
 export function navigateToThread(id) {   // exported: list.js rows navigate through it
+  state.routeReady = true;
   if (state.view === 'thread' && state.selected === id) { openThread(id); return; }
   history.pushState({ view: 'thread', id }, '', '#/c/' + encodeURIComponent(id));
   openThread(id);
@@ -646,6 +833,8 @@ export function navigateToThread(id) {   // exported: list.js rows navigate thro
 
 // Land on the view named by the URL — used by back/forward (popstate).
 function routeFromLocation() {
+  state.routeReady = true;
+  closeTransientSurfaces();
   const m = (location.hash || '').match(/^#\/c\/(.+)$/);
   const id = m ? decodeURIComponent(m[1]) : null;
   if (id && isValidTarget(id)) openThread(id);
@@ -662,17 +851,46 @@ function restoreView() {
   const param = new URLSearchParams(location.search).get('contact');
   const id = m ? decodeURIComponent(m[1]) : param;
   history.replaceState({ view: 'list' }, '', '#/');
-  if (id && isValidTarget(id)) navigateToThread(id);
+  if (id && isValidTarget(id)) {
+    // A warm-cache preview may already have painted this exact thread. Do not
+    // use navigateToThread's same-thread fast path here: the authoritative
+    // roster still has to establish the list baseline underneath the deep
+    // link so one Back returns to the list.
+    history.pushState({ view: 'thread', id }, '', '#/c/' + encodeURIComponent(id));
+    openThread(id);
+  } else showList();
+  state.routeReady = true;
+}
+
+// Cache-derived routing is provisional: it may know a contact the live roster
+// has removed, or not yet know a newly-added contact named by a deep link. Paint
+// what the cache can validate without rewriting the URL or consuming the route;
+// the first authoritative status response calls restoreView exactly once.
+function previewCachedRoute() {
+  const m = (location.hash || '').match(/^#\/c\/(.+)$/);
+  const param = new URLSearchParams(location.search).get('contact');
+  const id = m ? decodeURIComponent(m[1]) : param;
+  if (id && isValidTarget(id)) openThread(id);
   else showList();
 }
 
 window.addEventListener('popstate', routeFromLocation);
 
+function closeTransientSurfaces() {
+  closeActionSheet();
+  closeForwardSheet();
+  closeModal($('settings-sheet'));
+  closeCompactConfirm();
+}
+
 // Notification deep-link (SW postMessage, app already open). Validate the id
 // against the roster so an unknown/crafted value can't select a real target.
 /** @param {string} id */
 function selectContactIfValid(id) {
-  if (id && isValidTarget(id)) navigateToThread(id);
+  if (id && isValidTarget(id)) {
+    closeTransientSurfaces();
+    navigateToThread(id);
+  }
 }
 
 $('back-btn').addEventListener('click', () => history.back());
@@ -743,14 +961,15 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   if (isRoomId(state.selected)) {
     const r = roomById(state.selected);
     $('thread-name').textContent = (r && r.name) || '#crew';
-    $('thread-status').textContent = 'everyone';
+    if ($('thread-status').textContent !== 'everyone') $('thread-status').textContent = 'everyone';
     $('stop-btn').classList.add('hidden');
     renderContextGauge(null);   // ── context gauge ── rooms have no bar
     return;
   }
   const c = state.contacts.find((x) => x.id === state.selected);
   $('thread-name').textContent = (c && c.name) || 'contact';
-  $('thread-status').textContent = threadStatusText(c);
+  const status = threadStatusText(c);
+  if ($('thread-status').textContent !== status) $('thread-status').textContent = status;
   // Interrupt is offered whenever the contact is live — health lags the
   // roster refresh, and "stop mid-thought" can't wait for it to catch up.
   $('stop-btn').classList.toggle('hidden', !c || c.status === 'offline');
@@ -764,7 +983,9 @@ function threadStatusText(contact) {
   if (contact.status === 'offline') {
     s = 'offline';
   } else {
-    const h = HEALTH_LABELS[contact.health];
+    const h = contactNeedsAttention(contact)
+      ? HEALTH_LABELS.prompt
+      : HEALTH_LABELS[contact.health === 'prompt' ? 'ok' : contact.health];
     if (h) s += ' · ' + h;
   }
   // Route Health L1: the honest delivery state, after presence/health.
@@ -779,6 +1000,11 @@ function threadStatusText(contact) {
   // The away line rides under the name, after presence/health.
   if (contact.away) s += ' · 💬 ' + contact.away;
   return s;
+}
+
+/** @param {Contact | undefined | null} contact @returns {boolean} */
+export function contactNeedsAttention(contact) {
+  return !!contact && (contact.attention === true || state.attentions.has(contact.id));
 }
 
 /* ── context gauge ───────────────────────────────────────────────────────────
@@ -1265,38 +1491,14 @@ function autogrow() {
 function draftKey() { return 'draft-' + state.selected; }
 
 function restoreDraft() {
-  input.value = localStorage.getItem(draftKey()) || '';
+  input.value = readStoredText(draftKey()) || '';
   autogrow();
 }
 
 input.addEventListener('input', () => {
-  localStorage.setItem(draftKey(), input.value);
+  try { localStorage.setItem(draftKey(), input.value); } catch (_) { /* keep the live draft */ }
   autogrow();
 });
-
-/* iOS shows a Prev/Next/Done accessory bar above the keyboard whenever
-   the page has more than one focusable element. While the composer is
-   focused, take every other control out of the tab order (taps still
-   work) so Safari sees a single input and drops the bar — the
-   iMessage-clean keyboard. Restored on blur for desktop keyboard users. */
-/** @param {boolean} on */
-function setComposerFocusMode(on) {
-  document.querySelectorAll('button, [href], input, [tabindex]').forEach((node) => {
-    const el = /** @type {HTMLElement} */ (node);
-    if (el === input) return;
-    if (on) {
-      // DOMStringMap coerces the RHS to a string at runtime; the cast is inert
-      // (a comment), so the assignment stays byte-identical (no String() wrap).
-      if (!el.dataset.tabSaved) el.dataset.tabSaved = /** @type {?} */ (el.tabIndex);
-      el.tabIndex = -1;
-    } else if (el.dataset.tabSaved !== undefined) {
-      el.tabIndex = Number(el.dataset.tabSaved);
-      delete el.dataset.tabSaved;
-    }
-  });
-}
-input.addEventListener('focus', () => setComposerFocusMode(true));
-input.addEventListener('blur', () => setComposerFocusMode(false));
 
 const coarsePointer = matchMedia('(pointer: coarse)').matches;
 input.addEventListener('keydown', (e) => {
@@ -1311,6 +1513,8 @@ input.addEventListener('keydown', (e) => {
 /* ---------- attachments ---------- */
 
 let pendingImage = null; // base64 payload (no data: prefix)
+let pendingImageThread = null;
+let attachmentGeneration = 0;
 
 $('attach-btn').addEventListener('click', () => $('attach-input').click());
 
@@ -1319,7 +1523,12 @@ $('attach-input').addEventListener('change', async (e) => {
   const file = target.files && target.files[0];
   target.value = '';
   if (!file) return;
+  const generation = ++attachmentGeneration;
+  const thread = state.selected;
   const dataUrl = await downscale(file).catch(() => null);
+  // Decoding is asynchronous. Navigation, removal, or a newer picker invalidates
+  // this result so an old photo cannot attach itself to a different thread.
+  if (generation !== attachmentGeneration || thread !== state.selected) return;
   if (!dataUrl) {
     // Never fail silently: a CSP block or an undecodable file used to end
     // here with no trace (found live 2026-07-06).
@@ -1327,6 +1536,7 @@ $('attach-input').addEventListener('change', async (e) => {
     return;
   }
   pendingImage = dataUrl.split(',')[1];
+  pendingImageThread = thread;
   /** @type {HTMLImageElement} */ ($('attach-thumb')).src = dataUrl;
   $('attach-preview').classList.remove('hidden');
 });
@@ -1334,7 +1544,9 @@ $('attach-input').addEventListener('change', async (e) => {
 $('attach-remove').addEventListener('click', clearAttachment);
 
 function clearAttachment() {
+  attachmentGeneration++;
   pendingImage = null;
+  pendingImageThread = null;
   /** @type {HTMLImageElement} */ ($('attach-thumb')).src = '';
   $('attach-preview').classList.add('hidden');
 }
@@ -1355,20 +1567,20 @@ function downscale(file) {
       canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
       resolve(canvas.toDataURL('image/jpeg', 0.85));
     };
-    img.onerror = reject;
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image decode failed')); };
     img.src = url;
   });
 }
 
 function sendMessage() {
   const body = input.value.trim();
-  const image = pendingImage;
+  const image = pendingImageThread === state.selected ? pendingImage : null;
   if ((!body && !image) || !state.selected) return;
-  input.value = '';
-  localStorage.removeItem(draftKey());
-  clearAttachment();
-  autogrow();
-  requestNotifyPermission();
+  if (outboundTooLong(body)) {
+    flashToast('Message is over 4,000 bytes — shorten it before sending');
+    input.focus();
+    return;
+  }
   // A quote rides on a text send only — the upload path carries none, so a
   // photo drops any pending quote rather than show an inset the agent won't get.
   const quote = image ? null : state.quote;
@@ -1385,10 +1597,27 @@ function sendMessage() {
     inflight: false,
   };
   state.pending.push(msg);
+
+  // Persist before clearing the composer. If storage is full/unavailable while
+  // offline, the message has nowhere durable to go: leave every byte (including
+  // the attachment/quote) in place and say so instead of creating a volatile
+  // queued bubble that disappears on reload.
+  const durable = savePending();
+  if (!durable) {
+    state.pending.pop();
+    flashToast('Couldn’t save a retry copy — message kept in composer');
+    input.focus();
+    return;
+  }
+
+  input.value = '';
+  try { localStorage.removeItem(draftKey()); } catch (_) { /* cleared in memory */ }
+  clearAttachment();
+  autogrow();
+  requestNotifyPermission();
   state.guidance = null;   // whatever this message was, the No has its answer
   state.quote = null;      // the chip is consumed; the quote now rides on the msg
   renderQuoteChip();
-  savePending();
   renderFeed();
   if (!state.connected) {                // banner is up — don't wait on a dead link
     msg.mstate = 'queued';
@@ -1397,6 +1626,11 @@ function sendMessage() {
     return;
   }
   deliver(msg);
+}
+
+/** @param {string} text @returns {boolean} */
+function outboundTooLong(text) {
+  return new TextEncoder().encode(text).length > MAX_MESSAGE_BYTES;
 }
 
 $('send-btn').addEventListener('click', sendMessage);
@@ -1503,6 +1737,11 @@ function attachBubbleActions(el, meta) {
     }
     lastTap = now;
   }, { passive: true });
+  el.addEventListener('touchcancel', () => {
+    clearTimeout(lpTimer);
+    lpStart = null;
+    lastTap = null;
+  }, { passive: true });
   // Desktop mirrors: right-click = select menu, double-click = reactions.
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
@@ -1573,6 +1812,11 @@ function openActionSheet(meta, at, mode, ghostGuard) {
   }
   actionOpenedAt = Date.now();
   positionActionMenu(at);
+  requestAnimationFrame(() => {
+    const first = /** @type {HTMLElement | null} */ (
+      $('action-menu').querySelector('button:not(.hidden):not(:disabled)'));
+    if (first) first.focus();
+  });
 }
 
 /* ---------- select-menu actions: copy & forward (feature #31) ---------- */
@@ -1630,25 +1874,31 @@ function openForwardSheet(meta) {
       row.appendChild(off);
     }
     row.onclick = () => {
-      forwardTo(t.id, meta);
+      const result = forwardTo(t.id, meta);
       closeForwardSheet();
-      flashToast('Forwarded to ' + t.name);
+      flashToast(result === 'accepted' ? 'Forwarded to ' + t.name
+        : result === 'too-long' ? 'Forward is over 4,000 bytes — shorten the original first'
+        : 'Couldn’t save the forward — it was not sent');
     };
     list.appendChild(row);
   }
-  $('forward-sheet').classList.remove('hidden');
+  openModal($('forward-sheet'), list.querySelector('button') || $('forward-close'));
 }
 
-function closeForwardSheet() { $('forward-sheet').classList.add('hidden'); }
+function closeForwardSheet() {
+  closeModal($('forward-sheet'));
+}
 
-/** @param {string} targetId @param {BubbleMeta} meta */
+/** @param {string} targetId @param {BubbleMeta} meta @returns {'accepted'|'too-long'|null} */
 function forwardTo(targetId, meta) {
+  const text = forwardText(meta.name, meta.text);
+  if (outboundTooLong(text)) return 'too-long';
   /** @type {PendingMsg} */
   const msg = {
     clientId: crypto.randomUUID(),
     agent: targetId,
     name: threadName(targetId) || '?',
-    text: forwardText(meta.name, meta.text),
+    text,
     image: null,
     quote: null,
     ts: new Date().toISOString(),
@@ -1656,14 +1906,19 @@ function forwardTo(targetId, meta) {
     inflight: false,
   };
   state.pending.push(msg);
-  savePending();
+  const durable = savePending();
+  if (!durable) {
+    state.pending.pop();
+    return null;
+  }
   renderList();          // the target's row preview shows the forward immediately
   if (!state.connected) {
     msg.mstate = 'queued';
     savePending();
-    return;
+    return 'accepted';
   }
   deliver(msg);
+  return 'accepted';
 }
 
 $('forward-close').addEventListener('click', closeForwardSheet);
@@ -1683,6 +1938,7 @@ function enterSelectMode(seedId) {
   document.documentElement.classList.add('selecting');
   renderSelectBar();
   renderFeed();
+  if (seedId != null) requestAnimationFrame(() => focusSelectedMessage(seedId));
 }
 
 function exitSelectMode() {
@@ -1694,12 +1950,20 @@ function exitSelectMode() {
   renderFeed();
 }
 
-/** @param {number} id */
-function toggleSelect(id) {
+/** @param {number} id @param {boolean} [restoreFocus] */
+function toggleSelect(id, restoreFocus) {
   if (state.selectedIds.has(id)) state.selectedIds.delete(id);
   else state.selectedIds.add(id);
   renderSelectBar();
   renderFeed();
+  if (restoreFocus) requestAnimationFrame(() => focusSelectedMessage(id));
+}
+
+/** @param {number} id */
+function focusSelectedMessage(id) {
+  const replacement = /** @type {HTMLElement | null} */ (
+    document.querySelector('[data-message-id="' + id + '"]'));
+  if (replacement) replacement.focus();
 }
 
 function renderSelectBar() {
@@ -1716,7 +1980,19 @@ function renderSelectBar() {
    full feed re-render each toggle causes. */
 /** @param {HTMLElement} el @param {number} id */
 function attachSelect(el, id) {
-  if (state.selecting && state.selectedIds.has(id)) el.classList.add('sel-on');
+  el.dataset.messageId = String(id);
+  if (state.selecting) {
+    const checked = state.selectedIds.has(id);
+    if (checked) el.classList.add('sel-on');
+    el.setAttribute('role', 'checkbox');
+    el.setAttribute('aria-checked', checked ? 'true' : 'false');
+    el.tabIndex = 0;
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      toggleSelect(id, true);
+    });
+  }
   el.addEventListener('click', (e) => {
     if (!state.selecting) return;
     // Bubbles carry live <a> links; while selecting, a tap on one must toggle
@@ -1750,6 +2026,8 @@ function flashToast(text) {
     el = document.createElement('div');
     el.id = 'app-toast';
     el.className = 'ctx-toast hidden';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
     document.body.appendChild(el);
   }
   el.textContent = text;
@@ -1851,7 +2129,9 @@ function firstEmoji(str) {
   return '';
 }
 
-function closeActionSheet() { $('action-sheet').classList.add('hidden'); }
+function closeActionSheet() {
+  closeModal($('action-sheet'));
+}
 
 // Raise the menu AT the press point (touch or cursor), in viewport coordinates.
 // position:fixed makes {x,y} a viewport anchor — immune to the feed's scroll
@@ -1863,13 +2143,23 @@ function closeActionSheet() { $('action-sheet').classList.add('hidden'); }
 function positionActionMenu(at) {
   const menu = $('action-menu');
   menu.style.visibility = 'hidden';        // reveal to measure, place, then show
-  $('action-sheet').classList.remove('hidden');
-  const mw = menu.offsetWidth, mh = menu.offsetHeight, pad = 8;
-  const vw = window.innerWidth, vh = window.innerHeight;
+  openModal($('action-sheet'));
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  const vv = window.visualViewport;
+  const viewportLeft = vv ? Math.max(0, vv.offsetLeft) : 0;
+  const viewportTop = vv ? Math.max(0, vv.offsetTop) : 0;
+  const viewportRight = viewportLeft + (vv ? vv.width : window.innerWidth);
+  const viewportBottom = viewportTop + (vv ? vv.height : window.innerHeight);
+  const safeStyle = getComputedStyle($('action-sheet'));
+  const safe = (name) => Math.max(0, parseFloat(safeStyle.getPropertyValue(name)) || 0);
+  const minLeft = viewportLeft + safe('padding-left') + 8;
+  const minTop = viewportTop + safe('padding-top') + 8;
+  const maxRight = viewportRight - safe('padding-right') - 8;
+  const maxBottom = viewportBottom - safe('padding-bottom') - 8;
   let top = at.y;
-  if (top + mh + pad > vh) top = at.y - mh;   // would spill below → flip above the finger
-  top = Math.max(pad, Math.min(top, vh - mh - pad));
-  const left = Math.max(pad, Math.min(at.x, vw - mw - pad));
+  if (top + mh > maxBottom) top = at.y - mh;   // would spill below → flip above the finger
+  top = Math.max(minTop, Math.min(top, maxBottom - mh));
+  const left = Math.max(minLeft, Math.min(at.x, maxRight - mw));
   menu.style.left = left + 'px';
   menu.style.top = top + 'px';
   menu.style.visibility = 'visible';
@@ -2025,6 +2315,7 @@ function dropPendingEcho(agent, text, clientId) {
   if (i !== -1) { state.pending.splice(i, 1); savePending(); }
 }
 
+/** @returns {boolean} */
 function savePending() {
   try {
     localStorage.setItem('outbox', JSON.stringify(
@@ -2032,11 +2323,16 @@ function savePending() {
         clientId: m.clientId, agent: m.agent, name: m.name, text: m.text,
         image: m.image || null, quote: m.quote || null, ts: m.ts, mstate: m.mstate,
       }))));
-  } catch (e) { /* storage full — best-effort, like the event cache */ }
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 function loadPending() {
-  const saved = JSON.parse(localStorage.getItem('outbox') || '[]');
+  const saved = readStoredJSON('outbox', [], Array.isArray).filter((m) =>
+    m && typeof m === 'object' && typeof m.clientId === 'string' &&
+    typeof m.agent === 'string' && typeof m.text === 'string');
   state.pending = saved.map((m) => ({
     ...m,
     inflight: false,

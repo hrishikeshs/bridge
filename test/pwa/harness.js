@@ -226,13 +226,13 @@ function makeFetch(harness) {
     const method = (init.method || 'GET').toUpperCase();
     let body = null;
     if (init.body != null) { try { body = JSON.parse(init.body); } catch (_) { body = init.body; } }
-    const call = { url: String(url), method, body, headers: init.headers || {} };
+    const call = { url: String(url), method, body, headers: init.headers || {}, signal: init.signal || null };
     harness.calls.push(call);
     const p = call.url.split('?')[0];
 
     const h = harness.handlers[p];
     let spec;
-    if (typeof h === 'function') spec = h(call);
+    if (typeof h === 'function') spec = await h(call);
     else if (h) spec = h;
     else spec = harness.defaultResponse(p, call);
     return toResponse(spec);
@@ -247,18 +247,33 @@ function installNotification(win, permission) {
   win.Notification = Notification;
 }
 
-function installServiceWorker(win) {
+function installServiceWorker(win, harness) {
   const registration = {
     getNotifications: async () => [],
     showNotification: async () => {},
     pushManager: {
-      getSubscription: async () => null,
-      subscribe: async () => ({ endpoint: 'https://push.test/x', keys: {}, toJSON() { return { endpoint: 'https://push.test/x' }; } }),
+      getSubscription: async () => harness.pushSubscription,
+      subscribe: async () => {
+        harness.push.subscriptions++;
+        const sub = {
+          endpoint: 'https://push.test/x', keys: {},
+          toJSON() { return { endpoint: 'https://push.test/x' }; },
+          async unsubscribe() {
+            harness.push.unsubscriptions++;
+            harness.pushSubscription = null;
+            return true;
+          },
+        };
+        harness.pushSubscription = sub;
+        return sub;
+      },
     },
   };
   const sw = {
     register: async () => registration,
-    addEventListener: () => {},
+    addEventListener(type, fn) {
+      (harness.swListeners[type] || (harness.swListeners[type] = [])).push(fn);
+    },
     ready: Promise.resolve(registration),
   };
   Object.defineProperty(win.navigator, 'serviceWorker', { configurable: true, value: sw });
@@ -266,6 +281,11 @@ function installServiceWorker(win) {
 }
 
 function installMisc(win, harness) {
+  // jsdom does not copy Node's WHATWG text codecs onto Window, while real
+  // browsers always expose them. The app uses UTF-8 byte length for the
+  // server's 4,000-byte message contract.
+  if (!win.TextEncoder) win.TextEncoder = globalThis.TextEncoder;
+  if (!win.TextDecoder) win.TextDecoder = globalThis.TextDecoder;
   win.matchMedia = (q) => ({
     matches: false, media: q, onchange: null,
     addListener() {}, removeListener() {},
@@ -305,13 +325,22 @@ async function loadApp(opts = {}) {
   if (opts.localStorage) {
     for (const [k, v] of Object.entries(opts.localStorage)) win.localStorage.setItem(k, v);
   }
+  if (opts.storageThrows) {
+    const proto = Object.getPrototypeOf(win.localStorage);
+    proto.getItem = () => { throw new win.DOMException('blocked', 'SecurityError'); };
+    proto.setItem = () => { throw new win.DOMException('blocked', 'SecurityError'); };
+    proto.removeItem = () => { throw new win.DOMException('blocked', 'SecurityError'); };
+  }
 
   const harness = {
     dom, win, document: win.document,
     status, history,
     calls: [],
-    handlers: {},
+    handlers: { ...(opts.handlers || {}) },
     esInstances: [],
+    swListeners: Object.create(null),
+    push: { subscriptions: 0, unsubscriptions: 0 },
+    pushSubscription: null,
     _uuid: 0,
     clock: null,
   };
@@ -328,18 +357,37 @@ async function loadApp(opts = {}) {
   win.fetch = makeFetch(harness);
   win.EventSource = makeEventSource(harness.esInstances);
   installNotification(win, notifPerm);
-  installServiceWorker(win);
+  installServiceWorker(win, harness);
   installMisc(win, harness);
 
   // Run the app (THE SPLIT SEAM lives in injectApp / APP_ENTRY above).
   injectApp(win);
+  if (opts.initialTickMs) {
+    // Let immediately-resolved bootstrap fetches advance to the next bounded
+    // request before moving fake time, so either status or history blackholes
+    // can be exercised deterministically.
+    await flush();
+    harness.clock.tick(opts.initialTickMs);
+    await flush();
+  }
 
   // init() is async (awaits /api/status then /api/history then connectEvents).
   // Wait until it has wired the stream (an EventSource exists) OR bounced to the
   // pairing screen; then flush pending rAFs so the DOM is settled.
-  await waitFor(() => harness.esInstances.length > 0
+  const ready = await waitFor(() => harness.esInstances.length > 0
+    || (opts.readyMode === 'visible' && win.document.getElementById('app')
+        && !win.document.getElementById('app').classList.contains('hidden'))
+    || (win.document.getElementById('app')
+        && !win.document.getElementById('app').classList.contains('hidden')
+        && !win.document.getElementById('conn-banner').classList.contains('hidden'))
     || (win.document.getElementById('pair-screen')
         && !win.document.getElementById('pair-screen').classList.contains('hidden')));
+  if (!ready) {
+    throw new Error('PWA did not become ready: appHidden=' +
+      win.document.getElementById('app').classList.contains('hidden') +
+      ' pairHidden=' + win.document.getElementById('pair-screen').classList.contains('hidden') +
+      ' streams=' + harness.esInstances.length + ' calls=' + harness.calls.length);
+  }
   harness.clock.tick(20);
   await flush();
 
@@ -360,6 +408,10 @@ async function loadApp(opts = {}) {
   // Inject one SSE frame through the live stream and let the app render.
   harness.sse = async (obj) => { harness.es().emitMessage(obj); await flush(); };
   harness.sseNamed = async (type, obj) => { harness.es().emitNamed(type, obj); await flush(); };
+  harness.swMessage = async (data) => {
+    for (const fn of harness.swListeners.message || []) fn({ data });
+    await flush();
+  };
 
   // Click a conversation-list row by its visible name (real navigation path).
   harness.openContact = async (name) => {

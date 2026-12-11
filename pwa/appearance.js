@@ -14,6 +14,14 @@
 
 'use strict';
 
+function stored(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+
+function store(key, value) {
+  try { localStorage.setItem(key, value); } catch (_) { /* appearance remains usable for this session */ }
+}
+
 /* ---------- theme ----------
    Every colour is a CSS custom property; three [data-theme] palettes live in
    style.css. Golden Hour is the default (the base :root values + the manifest
@@ -41,7 +49,7 @@ export const THEME_INFO = {
 };
 
 export function currentTheme() {
-  const t = localStorage.getItem('theme');
+  const t = stored('theme');
   return THEMES.includes(t) ? t : 'golden-hour';
 }
 
@@ -56,7 +64,7 @@ function applyTheme(theme) {
 /** @param {string} theme */
 export function setTheme(theme) {
   if (!THEMES.includes(theme)) return;
-  localStorage.setItem('theme', theme);
+  store('theme', theme);
   applyTheme(theme);
 }
 
@@ -71,7 +79,7 @@ export const WALLPAPERS = ['airy', 'whisper', 'off'];
 export const WALLPAPER_NAMES = { airy: 'Bridge · airy veil', whisper: 'Bridge · whisper veil', off: 'Off' };
 
 export function currentWallpaper() {   // exported: screensaver.js reads it for eligibility
-  const w = localStorage.getItem('wallpaper');
+  const w = stored('wallpaper');
   return WALLPAPERS.includes(w) ? w : 'airy';
 }
 
@@ -85,7 +93,7 @@ function applyWallpaper(w) {
 /** @param {string} w */
 export function setWallpaper(w) {
   if (!WALLPAPERS.includes(w)) return;
-  localStorage.setItem('wallpaper', w);
+  store('wallpaper', w);
   applyWallpaper(w);
 }
 
@@ -137,7 +145,7 @@ function solarPhase(date) {
 // Default ON; the settings toggle stores 'off' to opt out. Only an explicit
 // 'off' disables it, so the drift is on for everyone who never opens settings.
 export function paletteFollowsSun() {
-  return localStorage.getItem('paletteSun') !== 'off';
+  return stored('paletteSun') !== 'off';
 }
 
 // Off → the static day anchor (today's exact look). The attribute is inert
@@ -149,7 +157,7 @@ export function applyPhase() {
 
 /** @param {boolean} on */
 export function setPaletteSun(on) {
-  localStorage.setItem('paletteSun', on ? 'on' : 'off');
+  store('paletteSun', on ? 'on' : 'off');
   applyPhase();
 }
 

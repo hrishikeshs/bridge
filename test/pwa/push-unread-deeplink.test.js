@@ -31,6 +31,82 @@ test('push button hides and the subscribe flow runs when already granted', async
   assert.ok(h.callsTo('/api/push/key').length > 0, 'fetched the VAPID key en route');
 });
 
+test('notification OFF remains authoritative when storage is unavailable', async (t) => {
+  const h = await loadApp({ notificationPermission: 'granted', storageThrows: true });
+  t.after(() => h.teardown());
+  await h.waitUntil(() => h.push.subscriptions === 1);
+
+  await h.click('settings-btn');
+  await h.click('notif-row');
+  await h.flush();
+  assert.equal(h.push.unsubscriptions, 1, 'existing subscription was removed');
+  assert.equal(h.push.subscriptions, 1, 'same-session OFF did not immediately resubscribe');
+  assert.equal(h.$('notif-row').getAttribute('aria-checked'), 'false');
+});
+
+test('notification OFF fences an auto-subscribe already waiting on the key', async (t) => {
+  let releaseKey;
+  const key = new Promise((resolve) => { releaseKey = resolve; });
+  const h = await loadApp({
+    notificationPermission: 'granted',
+    storageThrows: true,
+    handlers: { '/api/push/key': () => key },
+  });
+  t.after(() => h.teardown());
+  await h.waitUntil(() => h.callsTo('/api/push/key').length === 1);
+
+  await h.click('settings-btn');
+  await h.click('notif-row');
+  releaseKey({ status: 200, body: { key: 'AAAA' } });
+  await h.flush();
+  assert.equal(h.push.subscriptions, 0, 'late key result could not override OFF');
+  assert.equal(h.callsTo('/api/push/subscribe').length, 0, 'daemon never registered a late subscription');
+});
+
+test('notification OFF converges after a late daemon subscribe response', async (t) => {
+  let releaseSubscribe;
+  const subscribe = new Promise((resolve) => { releaseSubscribe = resolve; });
+  const h = await loadApp({
+    notificationPermission: 'granted',
+    storageThrows: true,
+    handlers: { '/api/push/subscribe': () => subscribe },
+  });
+  t.after(() => h.teardown());
+  await h.waitUntil(() => h.callsTo('/api/push/subscribe').length === 1);
+
+  await h.click('settings-btn');
+  await h.click('notif-row');
+  assert.equal(h.pushSubscription, null, 'OFF released the local subscription');
+
+  releaseSubscribe({ status: 200, body: { ok: true } });
+  await h.flush();
+  assert.ok(h.callsTo('/api/push/unsubscribe').length >= 2,
+    'late registration was followed by a final daemon unsubscribe');
+  assert.equal(h.pushSubscription, null, 'late registration could not restore local push');
+  assert.equal(h.$('notif-row').getAttribute('aria-checked'), 'false');
+});
+
+test('notification OFF converges when the late subscribe response is lost', async (t) => {
+  let rejectSubscribe;
+  const subscribe = new Promise((resolve, reject) => { rejectSubscribe = reject; });
+  const h = await loadApp({
+    notificationPermission: 'granted',
+    storageThrows: true,
+    handlers: { '/api/push/subscribe': () => subscribe },
+  });
+  t.after(() => h.teardown());
+  await h.waitUntil(() => h.callsTo('/api/push/subscribe').length === 1);
+
+  await h.click('settings-btn');
+  await h.click('notif-row');
+  rejectSubscribe(new Error('response lost after possible server commit'));
+  await h.flush();
+  assert.ok(h.callsTo('/api/push/unsubscribe').length >= 2,
+    'response loss still triggered final daemon convergence');
+  assert.equal(h.pushSubscription, null);
+  assert.equal(h.$('notif-row').getAttribute('aria-checked'), 'false');
+});
+
 /* ---- unread badges ---- */
 
 test('an inbound reply while on the list raises the row badge and title count', async (t) => {
@@ -71,4 +147,18 @@ test('a deep-link to an unknown id falls back to the list (never trusts the id)'
 
   assert.equal(h.$('list-view').classList.contains('hidden'), false, 'stayed on the list');
   assert.equal(h.$('thread-view').classList.contains('hidden'), true, 'no thread opened');
+});
+
+test('service-worker deep-links close transient surfaces before changing threads', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+  await h.click('settings-btn');
+  assert.equal(h.$('settings-sheet').classList.contains('hidden'), false);
+
+  await h.swMessage({ type: 'open-contact', contact: 'ludwig' });
+  assert.equal(h.$('thread-name').textContent, 'ludwig');
+  for (const id of ['action-sheet', 'forward-sheet', 'settings-sheet']) {
+    assert.equal(h.$(id).classList.contains('hidden'), true, id + ' closed before navigation');
+  }
 });

@@ -21,7 +21,7 @@ import { state } from './app.js';
 /** @param {string} contactId */
 export function markSeen(contactId) {
   state.lastSeen[contactId] = state.lastEventId;
-  localStorage.setItem('lastSeen', JSON.stringify(state.lastSeen));
+  try { localStorage.setItem('lastSeen', JSON.stringify(state.lastSeen)); } catch (_) { /* in-memory cursor still works */ }
 }
 
 // Unread = agent replies/mentions newer than the stored cursor. Outbound and

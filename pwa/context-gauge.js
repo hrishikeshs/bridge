@@ -19,7 +19,7 @@
 
 'use strict';
 
-import { $, state, isRoomId, threadName, api, updateThreadHeader } from './app.js';
+import { $, state, isRoomId, threadName, api, updateThreadHeader, openModal, closeModal } from './app.js';
 
 // One-time capability check: color-mix lets the fill blend the theme's own
 // --attn/--danger so every palette stays native. Where it's absent, fall back
@@ -121,11 +121,14 @@ function ensureCompactUI() {
   const sheet = document.createElement('div');
   sheet.id = 'ctx-confirm';
   sheet.className = 'sheet hidden';
+  sheet.setAttribute('role', 'dialog');
+  sheet.setAttribute('aria-modal', 'true');
+  sheet.setAttribute('aria-labelledby', 'ctx-confirm-title');
   sheet.innerHTML =
     '<div class="sheet-backdrop" id="ctx-confirm-backdrop"></div>' +
     '<div class="sheet-panel ctx-confirm-panel">' +
       '<div class="sheet-grip"></div>' +
-      '<div class="sheet-title">Compact context</div>' +
+      '<div class="sheet-title" id="ctx-confirm-title">Compact context</div>' +
       '<p class="ctx-confirm-msg" id="ctx-confirm-msg"></p>' +
       '<div class="ctx-confirm-actions">' +
         '<button type="button" class="ctx-btn primary" id="ctx-confirm-ok">Compact</button>' +
@@ -140,6 +143,8 @@ function ensureCompactUI() {
   const toast = document.createElement('div');
   toast.id = 'ctx-toast';
   toast.className = 'ctx-toast hidden';
+  toast.setAttribute('role', 'status');
+  toast.setAttribute('aria-live', 'polite');
   root.appendChild(toast);
 }
 
@@ -150,12 +155,12 @@ function openCompactConfirm(contact) {
   const name = contact.name || threadName(contact.id) || 'this agent';
   $('ctx-confirm-msg').textContent =
     'Compact ' + name + '’s context? This summarizes the conversation so far to free up room.';
-  $('ctx-confirm').classList.remove('hidden');
+  openModal($('ctx-confirm'), $('ctx-confirm-ok'));
 }
 
-function closeCompactConfirm() {
+export function closeCompactConfirm() {
   const el = $('ctx-confirm');
-  if (el) el.classList.add('hidden');
+  if (el) closeModal(el);
   compactTarget = null;
 }
 

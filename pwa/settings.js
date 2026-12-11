@@ -22,7 +22,7 @@
 
 'use strict';
 
-import { $, state, renderList } from './app.js';
+import { $, state, renderList, openModal, closeModal } from './app.js';
 import {
   THEMES, THEME_INFO, currentTheme, setTheme,
   WALLPAPERS, WALLPAPER_NAMES, currentWallpaper, setWallpaper,
@@ -36,11 +36,14 @@ import { updatePushButton, setPushEnabled, pushUserOff } from './notifications.j
 // preference mirrored on state.focus — the same shape as the theme/wallpaper.
 export function setFocusButton() {
   const b = $('focus-btn');
-  if (b) b.classList.toggle('active', state.focus);
+  if (b) {
+    b.classList.toggle('active', state.focus);
+    b.setAttribute('aria-pressed', state.focus ? 'true' : 'false');
+  }
 }
 export function toggleFocus() {
   state.focus = !state.focus;
-  localStorage.setItem('focus', state.focus ? '1' : '0');
+  try { localStorage.setItem('focus', state.focus ? '1' : '0'); } catch (_) { /* live preference still works */ }
   setFocusButton();
   renderList();
 }
@@ -51,11 +54,20 @@ document.getElementById('focus-btn').addEventListener('click', toggleFocus);
 // way) rather than through setFocusButton()/state.
 {
   const b = document.getElementById('focus-btn');
-  if (b) b.classList.toggle('active', localStorage.getItem('focus') === '1');
+  let active = false;
+  try { active = localStorage.getItem('focus') === '1'; } catch (_) { /* storage unavailable */ }
+  if (b) {
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
 }
 document.getElementById('settings-btn').addEventListener('click', openSettings);
 document.getElementById('settings-close').addEventListener('click', closeSettings);
 document.getElementById('settings-backdrop').addEventListener('click', closeSettings);
+document.addEventListener('keydown', (e) => {
+  if (/** @type {KeyboardEvent} */ (e).key === 'Escape' &&
+      !$('settings-sheet').classList.contains('hidden')) closeSettings();
+});
 document.getElementById('notif-row').addEventListener('click', async () => {
   // The row is a real switch now: flip to the opposite of the current state.
   // From 'default' permission the ON direction runs the iOS permission prompt
@@ -102,7 +114,7 @@ export function openSettings() {
   renderPaletteSun();
   renderNotifState();
   /** @type {HTMLInputElement} */ ($('mystatus-input')).value = state.myStatus || '';
-  $('settings-sheet').classList.remove('hidden');
+  openModal($('settings-sheet'), $('settings-close'));
 }
 
 function renderWallpaperOptions() {
@@ -112,6 +124,7 @@ function renderWallpaperOptions() {
   for (const key of WALLPAPERS) {
     const row = document.createElement('button');
     row.className = 'theme-row';
+    row.setAttribute('aria-pressed', key === active ? 'true' : 'false');
     const name = document.createElement('span');
     name.className = 'theme-name';
     name.textContent = WALLPAPER_NAMES[key];
@@ -160,7 +173,7 @@ function renderPaletteSun() {
 }
 
 function closeSettings() {
-  $('settings-sheet').classList.add('hidden');
+  closeModal($('settings-sheet'));
 }
 
 function renderThemeOptions() {
@@ -171,6 +184,7 @@ function renderThemeOptions() {
     const info = THEME_INFO[key];
     const row = document.createElement('button');
     row.className = 'theme-row';
+    row.setAttribute('aria-pressed', key === active ? 'true' : 'false');
 
     const name = document.createElement('span');
     name.className = 'theme-name';

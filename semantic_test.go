@@ -191,6 +191,135 @@ func TestStaleResolutionCannotClearNewerApproval(t *testing.T) {
 	}
 }
 
+func TestSemanticApproveWaitsForProviderResolution(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{
+		contacts: map[string]*Contact{}, mailbox: map[string][]MailMessage{}, flushing: map[string]bool{},
+	}
+	const (
+		contactID = "semantic-approval-contact"
+		lease     = "semantic-approval-lease"
+	)
+	registry.contacts[contactID] = &Contact{ID: contactID, Name: "wise-deer", Status: "live"}
+	remoteMu.Lock()
+	remoteLeases[lease] = &remoteLease{
+		token: lease, protocol: 2, lastSeen: time.Now(),
+		agents: map[string]bool{contactID: true}, states: map[string]remoteState{},
+	}
+	remoteLeaseByContact[contactID] = lease
+	remoteMu.Unlock()
+	eventsMu.Lock()
+	oldEvents, oldCounter, oldAppends := events, eventCounter, historyAppends
+	events, eventCounter, historyAppends = nil, 0, 0
+	eventsMu.Unlock()
+	t.Cleanup(func() {
+		registry = oldRegistry
+		clearSemanticApproval(contactID)
+		remoteMu.Lock()
+		remoteDeleteLeaseLocked(lease)
+		remoteMu.Unlock()
+		eventsMu.Lock()
+		events, eventCounter, historyAppends = oldEvents, oldCounter, oldAppends
+		eventsMu.Unlock()
+	})
+
+	for _, tc := range []struct {
+		name, requestID string
+		invoke          func(http.ResponseWriter, *http.Request)
+		body            string
+	}{
+		{
+			name: "v2 endpoint", requestID: "request-v2",
+			invoke: func(w http.ResponseWriter, r *http.Request) { handleSemanticApprove(w, r, "test") },
+			body:   `{"agent":"semantic-approval-contact","request_id":"request-v2","decision":"accept"}`,
+		},
+		{
+			name: "legacy PWA endpoint", requestID: "request-legacy",
+			invoke: func(w http.ResponseWriter, r *http.Request) { handleApprove(w, r, "test") },
+			body:   `{"agent":"semantic-approval-contact","key":"1"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry.MarkPrompt(contactID, "approval "+tc.requestID)
+			semanticApprovalMu.Lock()
+			semanticApprovals[contactID] = semanticApproval{RequestID: tc.requestID, Kind: "command"}
+			semanticApprovalMu.Unlock()
+			remoteMu.Lock()
+			remoteLeases[lease].outbox = nil
+			remoteMu.Unlock()
+			eventsMu.Lock()
+			before := len(events)
+			eventsMu.Unlock()
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/approve", bytes.NewBufferString(tc.body))
+			done := make(chan struct{})
+			go func() { tc.invoke(recorder, request); close(done) }()
+
+			deadline := time.Now().Add(time.Second)
+			acked := false
+			for time.Now().Before(deadline) {
+				remoteMu.Lock()
+				l := remoteLeases[lease]
+				if l != nil && len(l.outbox) == 1 {
+					l.outbox[0].acked = true
+					acked = true
+				}
+				remoteMu.Unlock()
+				if acked {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if !acked {
+				t.Fatal("semantic approval command was not parked")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("semantic approval handler did not finish after ack")
+			}
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("approval status = %d, want 200", recorder.Code)
+			}
+			if !registry.Resolve(contactID).PromptOpen || !semanticApprovalPending(contactID) {
+				t.Fatal("transport acknowledgement resolved the provider-owned prompt")
+			}
+			eventsMu.Lock()
+			for _, event := range events[before:] {
+				if event.Type == "approved" || event.Type == "attention-clear" {
+					t.Fatalf("transport acknowledgement emitted premature %q", event.Type)
+				}
+			}
+			eventsMu.Unlock()
+
+			if !applySemanticEvent(registry.Resolve(contactID), SemanticEvent{
+				Type: SemanticEventApprovalResolved, RequestID: tc.requestID,
+			}) {
+				t.Fatal("matching provider resolution was not applied")
+			}
+			if registry.Resolve(contactID).PromptOpen || semanticApprovalPending(contactID) {
+				t.Fatal("provider resolution did not clear the prompt")
+			}
+			eventsMu.Lock()
+			clears, approved := 0, 0
+			for _, event := range events[before:] {
+				if event.Type == "attention-clear" {
+					clears++
+				}
+				if event.Type == "approved" {
+					approved++
+				}
+			}
+			eventsMu.Unlock()
+			if clears != 1 || approved != 0 {
+				t.Fatalf("provider resolution events: attention-clear=%d approved=%d; want 1/0", clears, approved)
+			}
+		})
+	}
+}
+
 func TestV2HelloPathForcesV2Negotiation(t *testing.T) {
 	if got := negotiatedTransportProtocol("/local/transport/v2/hello", 0); got != 2 {
 		t.Fatalf("v2 hello negotiated protocol %d, want 2", got)

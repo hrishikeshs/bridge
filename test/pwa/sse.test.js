@@ -36,6 +36,7 @@ test("'approved' resolves the card (Approved from phone)", async (t) => {
   assert.equal(card.classList.contains('resolved'), true, 'card collapsed');
   assert.match(h.qs('#feed .attn-resolved').textContent, /Approved from phone/);
   assert.equal(h.qs('#feed .keys'), null, 'no live buttons once resolved');
+  assert.doesNotMatch(h.$('thread-status').textContent, /waiting on you/, 'header clears immediately');
 });
 
 test("'attention-clear' resolves the card (Resolved)", async (t) => {
@@ -49,6 +50,33 @@ test("'attention-clear' resolves the card (Resolved)", async (t) => {
   const card = h.qs('#feed .attention');
   assert.equal(card.classList.contains('resolved'), true);
   assert.match(h.qs('#feed .attn-resolved').textContent, /Resolved/);
+  assert.doesNotMatch(h.$('thread-status').textContent, /waiting on you/, 'header clears immediately');
+});
+
+test('dedicated attention state outranks stale health and can re-raise', async (t) => {
+  const h = await loadApp({
+    status: {
+      contacts: [
+        { id: 'vint', name: 'vint', status: 'live', health: 'prompt', attention: false },
+        { id: 'ludwig', name: 'ludwig', status: 'live', health: 'ok', attention: true },
+      ],
+      rooms: [], my_status: '', now: 1720000000, started: 1720000000,
+    },
+  });
+  t.after(() => h.teardown());
+
+  const ludwig = h.qsa('#contact-list .row').find((row) => row.textContent.includes('ludwig'));
+  assert.match(ludwig.textContent, /needs your approval/, 'attention=true is visible even with health=ok');
+
+  await h.openContact('vint');
+  assert.doesNotMatch(h.$('thread-status').textContent, /waiting on you/,
+    'stale health=prompt alone is not approval authority');
+
+  await h.sse({ id: 100, type: 'attention', agent: 'vint', name: 'vint', text: PROMPT });
+  await h.sse({ id: 101, type: 'approved', agent: 'vint', name: 'vint', text: '1' });
+  await h.sse({ id: 102, type: 'attention', agent: 'vint', name: 'vint', text: PROMPT + '\nnew request' });
+  assert.match(h.$('thread-status').textContent, /waiting on you/,
+    'a genuinely new attention re-raises');
 });
 
 test('a resolved card re-expands on tap and shows the captured prompt', async (t) => {
@@ -111,6 +139,17 @@ test("'status' folds into the header — no bubble", async (t) => {
 
   assert.equal(h.qsa('#feed .msg').length, msgsBefore, 'status created no bubble');
   assert.match(h.$('thread-status').textContent, /brb lunch/, 'away line folded into header');
+});
+
+test('a malformed SSE frame is ignored without poisoning later messages', async (t) => {
+  const h = await loadApp();
+  t.after(() => h.teardown());
+  await h.openContact('vint');
+
+  h.es().emitMessage('{not-json');
+  await h.flush();
+  await h.sse({ id: 100, type: 'reply', agent: 'vint', name: 'vint', text: 'still alive' });
+  assert.match(h.qs('#feed .msg.reply').textContent, /still alive/);
 });
 
 test('heartbeat marks connected; error triggers a reconnect that creates a new stream', async (t) => {

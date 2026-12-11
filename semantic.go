@@ -362,7 +362,10 @@ func handleSemanticApprove(w http.ResponseWriter, r *http.Request, actor string)
 		return
 	}
 	audit("semantic-approve", fmt.Sprintf("%s <- %s", c.Name, req.Decision), actor)
-	Emit("approved", c.ID, c.Name, req.Decision)
+	// Transport acknowledgement means the decision reached the provider client,
+	// not that the provider resolved the request. Keep the card authoritative
+	// until a matching approval_resolved event owns SetPrompt(false),
+	// attention-clear, and notification replacement.
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

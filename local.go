@@ -179,6 +179,7 @@ func applyHookEvent(c *Contact) {
 		// stale text under the approve buttons).
 		raiseOrRefreshPrompt(c, snapshot)
 	} else {
+		clearApprovedPromptSuppression(c.ID)
 		if c.PromptOpen {
 			registry.SetPrompt(c.ID, false)
 			Emit("attention-clear", c.ID, c.Name, "")

@@ -7,8 +7,46 @@ package main
 import (
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+// A terminal approval may leave the just-answered dialog in a client's
+// scrollback-derived screen tail for several attests. Remember its signature
+// until one clean snapshot is observed so that stale evidence cannot reopen the
+// card and re-ring the phone. A different signature is never suppressed.
+var approvedPromptSuppression = struct {
+	sync.Mutex
+	byContact map[string]string
+}{byContact: map[string]string{}}
+
+func suppressApprovedPrompt(contactID, sig string) {
+	if contactID == "" || sig == "" {
+		return
+	}
+	approvedPromptSuppression.Lock()
+	approvedPromptSuppression.byContact[contactID] = sig
+	approvedPromptSuppression.Unlock()
+}
+
+func clearApprovedPromptSuppression(contactID string) {
+	approvedPromptSuppression.Lock()
+	delete(approvedPromptSuppression.byContact, contactID)
+	approvedPromptSuppression.Unlock()
+}
+
+func isApprovedPromptSuppressed(contactID, sig string) bool {
+	approvedPromptSuppression.Lock()
+	defer approvedPromptSuppression.Unlock()
+	return sig != "" && approvedPromptSuppression.byContact[contactID] == sig
+}
+
+func hasApprovedPromptSuppression(contactID string) bool {
+	approvedPromptSuppression.Lock()
+	defer approvedPromptSuppression.Unlock()
+	_, ok := approvedPromptSuppression.byContact[contactID]
+	return ok
+}
 
 // looksLikePrompt reports whether a captured pane is showing a Claude Code
 // permission dialog right now — the gate that keeps routine idle/waiting
@@ -170,9 +208,13 @@ func firstPromptLine(pane string) string {
 // existing behavior (no worse than today), never toward a wrong caption.
 func raiseOrRefreshPrompt(c *Contact, snapshot string) {
 	if !looksLikePrompt(snapshot) {
+		clearApprovedPromptSuppression(c.ID)
 		return
 	}
 	sig := firstPromptLine(snapshot)
+	if isApprovedPromptSuppressed(c.ID, sig) {
+		return
+	}
 	switch registry.MarkPrompt(c.ID, sig) {
 	case promptRaised, promptRefreshed:
 		Emit("attention", c.ID, c.Name, snapshot)

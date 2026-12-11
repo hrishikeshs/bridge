@@ -411,8 +411,9 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "not-waiting"})
 		return
 	}
+	semantic := remoteUsesSemanticProtocol(c.ID)
 	var deliverErr error
-	if remoteUsesSemanticProtocol(c.ID) {
+	if semantic {
 		deliverErr = deliverLegacySemanticApproval(c, req.Key)
 	} else {
 		deliverErr = transportFor(c).SendKey(c, req.Key)
@@ -422,11 +423,24 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": deliverErr.Error()})
 		return
 	}
+	// A terminal/v1 approval is complete once its whitelisted key has been
+	// acknowledged by the transport. Clear the authoritative prompt state now,
+	// rather than waiting for two later screen-scrape misses; a genuinely new or
+	// persistent terminal dialog will be raised again by the next attest. The
+	// semantic lane owns an explicit approval_resolved event and must keep its
+	// request open until that provider acknowledgement arrives.
 	audit("approve", c.Name+" <- "+req.Key, id)
-	Emit("approved", c.ID, c.Name, req.Key)
-	// The lock-screen "needs you" notification is now stale; replace it with a
-	// same-tag ✓ so it can't sit there demanding attention it already got.
-	clearAttnPush(c.ID, c.Name)
+	if !semantic {
+		suppressApprovedPrompt(c.ID, c.PromptSig)
+		registry.SetPrompt(c.ID, false)
+		Emit("approved", c.ID, c.Name, req.Key)
+		// The lock-screen "needs you" notification is now stale; replace it with
+		// a same-tag ✓ so it can't demand attention after the key landed.
+		clearAttnPush(c.ID, c.Name)
+	}
+	// Semantic approvals stay open until the provider sends approval_resolved.
+	// That event owns SetPrompt(false), attention-clear, and push replacement;
+	// transport acknowledgement alone is not provider resolution.
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

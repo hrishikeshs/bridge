@@ -50,7 +50,12 @@ const pushDebug = (m) => console.debug('[push]', m);
    Without the gate, the next app open would silently re-enable (line below:
    enablePush runs on every load once granted). */
 const PUSH_OFF_KEY = 'push-off';
-export function pushUserOff() { return localStorage.getItem(PUSH_OFF_KEY) === '1'; }
+let pushOffMemory = null;
+let pushIntentGeneration = 0;
+export function pushUserOff() {
+  if (pushOffMemory !== null) return pushOffMemory;
+  try { return localStorage.getItem(PUSH_OFF_KEY) === '1'; } catch (_) { return false; }
+}
 
 // Show the enable-notifications button whenever push is supported but not yet
 // granted+subscribed. iOS requires the permission prompt to come from a tap.
@@ -84,6 +89,20 @@ async function reconcilePushOff() {
   } catch (e) { pushDebug('reconcile failed: ' + (e && e.message ? e.message : e)); }
 }
 
+// A subscribe POST and the browser subscription are two separate pieces of
+// state. If OFF wins while registration is in flight, converge both pieces
+// again after the late response so the daemon cannot retain an endpoint that
+// the browser already released.
+/** @param {PushSubscription | null} sub */
+async function removePushSubscription(sub) {
+  try {
+    await fetch('/api/push/unsubscribe', { method: 'POST' });
+  } catch (e) { pushDebug('unsubscribe POST failed (offline?) — daemon prunes on 410 later'); }
+  try {
+    if (sub) await sub.unsubscribe();
+  } catch (e) { pushDebug('local unsubscribe failed: ' + (e && e.message ? e.message : e)); }
+}
+
 // Wired at import time (same startup point as in app.js). This runs while the
 // app.js↔notifications.js ESM cycle is still evaluating — before app.js's `$`
 // const is initialised — so it resolves the node via document.getElementById
@@ -112,12 +131,15 @@ export async function requestNotifyPermission() {
    because the daemon no longer knows the endpoint. */
 /** @param {boolean} on */
 export async function setPushEnabled(on) {
+  pushIntentGeneration++;
   if (on) {
-    localStorage.removeItem(PUSH_OFF_KEY);
+    pushOffMemory = false;
+    try { localStorage.removeItem(PUSH_OFF_KEY); } catch (_) { /* continue with live permission */ }
     await requestNotifyPermission();
     return;
   }
-  localStorage.setItem(PUSH_OFF_KEY, '1');
+  pushOffMemory = true;
+  try { localStorage.setItem(PUSH_OFF_KEY, '1'); } catch (_) { /* unsubscribe still applies now */ }
   try {
     await fetch('/api/push/unsubscribe', { method: 'POST' });
   } catch (e) { pushDebug('unsubscribe POST failed (offline?) — daemon prunes on 410 later'); }
@@ -139,17 +161,20 @@ export async function setPushEnabled(on) {
    funnels through this check by construction (setPushEnabled(true) clears
    the flag BEFORE walking the permission flow, so the ON path passes). */
 async function enablePush() {
+  const intentGeneration = pushIntentGeneration;
   try {
     if (pushUserOff()) { pushDebug('push is OFF by user choice'); return; }
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) { return;
     }
     if (Notification.permission !== 'granted') { pushDebug('not granted'); return; }
     const reg = await navigator.serviceWorker.ready;
+    if (pushUserOff() || intentGeneration !== pushIntentGeneration) return;
     let sub = await reg.pushManager.getSubscription();
     if (!sub) {
       const res = await fetch('/api/push/key');
       if (!res.ok) { pushDebug('key fetch failed ' + res.status); return; }
       const { key } = await res.json();
+      if (pushUserOff() || intentGeneration !== pushIntentGeneration) return;
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
         // TS 5.9's Uint8Array<ArrayBufferLike> vs BufferSource(ArrayBufferView<ArrayBuffer>)
@@ -157,11 +182,31 @@ async function enablePush() {
         applicationServerKey: /** @type {BufferSource} */ (urlB64ToUint8Array(key)),
       });
     }
-    const subRes = await fetch('/api/push/subscribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(sub),
-    });
+    if (pushUserOff() || intentGeneration !== pushIntentGeneration) {
+      if (pushUserOff()) await removePushSubscription(sub);
+      return;
+    }
+    let subRes;
+    try {
+      subRes = await fetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sub),
+      });
+    } catch (e) {
+      // The daemon may have committed before the response was lost. If OFF (or
+      // a newer intent) won meanwhile, do not rely on the earlier unsubscribe:
+      // converge once more after this registration attempt settles.
+      if (pushUserOff() || intentGeneration !== pushIntentGeneration) {
+        if (pushUserOff()) await removePushSubscription(sub);
+        return;
+      }
+      throw e;
+    }
+    if (pushUserOff() || intentGeneration !== pushIntentGeneration) {
+      if (pushUserOff()) await removePushSubscription(sub);
+      return;
+    }
     if (!subRes.ok) { pushDebug('subscribe failed ' + subRes.status); return; }
     pushDebug('subscribed');
   } catch (e) { pushDebug('ERROR ' + (e && e.message ? e.message : e)); }

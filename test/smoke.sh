@@ -772,6 +772,8 @@ Do you want to proceed?
    2. No, and tell Claude what to do differently'
 RT_ATTEST_DIALOG=$(RT_L="$LEASE3" RT_C="$RCID" RT_T="$RT_DIALOG_TAIL" python3 -c 'import json,os
 print(json.dumps({"lease":os.environ["RT_L"],"states":[{"id":os.environ["RT_C"],"ready":True,"prompt_open":True,"screen_tail":os.environ["RT_T"]}]}))')
+RT_ATTEST_STALE_ANSWERED=$(RT_L="$LEASE3" RT_C="$RCID" RT_T="$RT_DIALOG_TAIL" python3 -c 'import json,os
+print(json.dumps({"lease":os.environ["RT_L"],"states":[{"id":os.environ["RT_C"],"ready":True,"prompt_open":False,"screen_tail":os.environ["RT_T"]}]}))')
 RT_ATTEST_CLEAN3="{\"lease\":\"$LEASE3\",\"states\":[{\"id\":\"$RCID\",\"ready\":true,\"prompt_open\":false,\"screen_tail\":\"\"}]}"
 
 # rt_card: sim-otter's prompt_open off /local/contacts as open|shut (blank if gone).
@@ -854,9 +856,20 @@ RT_KEY_ACK="{\"lease\":\"$LEASE3\",\"ids\":[\"$RT_KEY_ID\"]}"
 check "ack the approval key -> 200"            200 "$(code "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_KEY_ACK" $BASE/local/transport/ack)"
 wait "$RT_APPROVE_PID"
 check "the blocked approve returned 200"       200 "$(cat "$RT_APPROVE_CODE")"
+[ "$(rt_card 2>/dev/null)" = shut ] \
+  && pass_msg "terminal approval clears prompt state immediately after ack" \
+  || fail_msg "terminal approval left stale prompt_open after successful ack"
 
-# BELT part 2 + CLEAR: a clean attest flips Ready() true (the held line now parks
-# and delivers) AND starts verifyPrompt's two-strike clear of the card.
+# Magnus-Bridge may retain the answered dialog in its buffer tail. The daemon
+# must suppress that exact just-approved signature until one clean frame, even
+# when the client's advisory prompt_open flag is already false.
+check "attest the answered stale tail -> 200" 200 "$(code "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ATTEST_STALE_ANSWERED" $BASE/local/transport/attest)"
+[ "$(rt_card 2>/dev/null)" = shut ] \
+  && pass_msg "answered stale tail cannot resurrect the prompt" \
+  || fail_msg "answered stale tail resurrected prompt_open"
+
+# BELT part 2: clearing prompt state does not make a stale dialog-attest ready.
+# A clean attest still has to flip Ready() true before the held line can deliver.
 check "attest a clean tail -> 200"             200 "$(code "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ATTEST_CLEAN3" $BASE/local/transport/attest)"
 RT_MAIL_F2=$(curl -s "${LOCAL_AUTH[@]}" "$BASE/local/transport/mail?lease=$LEASE3&wait=6")
 body_has "the held line delivers once the belt lifts" 'belt held by dialog' "$RT_MAIL_F2"
@@ -864,9 +877,21 @@ RT_MID_F2=$(printf '%s' "$RT_MAIL_F2" | rt_deliv id)
 RT_ACK_F2="{\"lease\":\"$LEASE3\",\"ids\":[\"$RT_MID_F2\"]}"
 check "ack the freed line -> 200"              200 "$(code "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ACK_F2" $BASE/local/transport/ack)"
 
-# CLEAR: keep attesting clean tails — verifyPrompt clears the card via the SAME
-# looksLikePrompt judge that raised it (two misses at ~2s ticks). The keepalive
-# holds the lease so this exercises the verifyPrompt clear, not an offline strike.
+# The clean attest above must release the tombstone through the REAL remote
+# observation path. Re-presenting the same command is now genuinely new work
+# and must raise again; otherwise a future identical prompt could be invisible.
+check "re-attest same command after clean -> 200" 200 "$(code "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ATTEST_DIALOG" $BASE/local/transport/attest)"
+RT_RERAISED=n
+for _ in $(seq 10); do
+  [ "$(rt_card 2>/dev/null)" = open ] && { RT_RERAISED=y; break; }
+  curl -s -o /dev/null "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ATTEST_DIALOG" $BASE/local/transport/attest
+  sleep 0.5
+done
+[ "$RT_RERAISED" = y ] \
+  && pass_msg "same-command prompt re-raised after a clean frame" \
+  || fail_msg "clean remote frame did not release prompt suppression"
+
+# CLEAR remains stable across later clean attests (no stale prompt resurrection).
 RT_CLEARED=n
 for _ in $(seq 20); do
   curl -s -o /dev/null "${J[@]}" "${LOCAL_AUTH[@]}" -d "$RT_ATTEST_CLEAN3" $BASE/local/transport/attest
