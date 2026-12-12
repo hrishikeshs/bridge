@@ -124,7 +124,7 @@ interface State {
   selecting: boolean;
   /** #34 export: event ids checked for the PNG. */
   selectedIds: Set<number>;
-  view: 'list' | 'thread';
+  view: 'list' | 'thread' | 'magnus';
   selected: string | null;
   focus: boolean;
   feedWindow: number;
@@ -146,4 +146,114 @@ interface State {
   routeReady: boolean;
   /** Set true after the first /api/status; gates the "Mac was asleep" banner. */
   wakeSeenOnce?: boolean;
+}
+
+/* ---------- Mobile Magnus Phase 1 read-model contract ---------- */
+
+interface MagnusAgent {
+  id: string;
+  bridge_contact_id: string | null;
+  name: string;
+  directory: string;
+  project_id: string;
+  provider: 'claude' | 'codex' | 'agy' | string;
+  model: string | null;
+  kind: 'interactive' | 'headless' | string;
+  status: 'running' | 'stopped' | 'suspended' | 'finished' | 'errored' | 'purged';
+  health: string | null;
+  expertise: string[];
+  attention_count: number;
+  busy: boolean;
+  created_at: string | null;
+  purged_at: string | null;
+}
+
+interface MagnusReviewSummary {
+  id: string;
+  project_id: string;
+  author_agent_id: string | null;
+  reviewer_agent_id: string | null;
+  author_name?: string | null;
+  reviewer_name?: string | null;
+  reviewer_provider?: string | null;
+  finding_count?: number | null;
+  title: string;
+  state: string;
+  unread: boolean;
+  round_count: number;
+  latest_round: number;
+  updated_at: string | null;
+}
+
+interface MagnusProjectCoord {
+  available: boolean;
+  updated_at: string | null;
+  active_work_count: number;
+  decision_count: number;
+  discovery_count: number;
+}
+
+interface MagnusProject {
+  id: string;
+  name: string;
+  directory: string;
+  agent_count: number;
+  active_count: number;
+  attention_count: number;
+  coord: MagnusProjectCoord;
+}
+
+type MagnusUnavailableReason =
+  | 'no-magnus-lease'
+  | 'no-snapshot'
+  | 'stale'
+  | 'schema-mismatch';
+
+interface MagnusSnapshot {
+  schema_version: number;
+  available: boolean;
+  reason: MagnusUnavailableReason | null;
+  source_epoch: string | null;
+  seq: number;
+  generated_at: string | null;
+  lease_age_s: number | null;
+  dnd: boolean;
+  attention_count: number;
+  agents: MagnusAgent[];
+  reviews: MagnusReviewSummary[];
+  projects: MagnusProject[];
+}
+
+interface MagnusSSEFrame {
+  schema_version: number;
+  source_epoch: string | null;
+  seq: number;
+  op: 'replace' | 'unavailable';
+  snapshot?: MagnusSnapshot;
+  reason?: MagnusUnavailableReason | string | null;
+}
+
+interface MagnusReviewFinding {
+  id: string;
+  severity?: string | null;
+  title: string;
+  body?: string | null;
+  status?: string | null;
+}
+
+interface MagnusReviewRound {
+  number: number;
+  state?: string | null;
+  created_at?: string | null;
+  markdown?: string | null;
+  findings?: MagnusReviewFinding[];
+}
+
+interface MagnusReviewDetail {
+  schema_version?: number;
+  available?: boolean;
+  reason?: MagnusUnavailableReason | string | null;
+  id: string;
+  rounds?: MagnusReviewRound[];
+  round?: MagnusReviewRound | null;
 }

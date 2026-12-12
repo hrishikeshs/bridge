@@ -54,6 +54,10 @@ import './settings.js';
 // The conversation list (roster view). The spine calls renderList (every
 // roster/status change) and updateUnreadTotals (the feed clears unread).
 import { renderList, updateUnreadTotals } from './list.js';
+// Mobile Magnus: hamburger drawer, #/magnus roster, and review findings reader.
+import {
+  refreshMagnus, handleMagnusSSE, closeMagnusSheets, updateNavActive, renderMagnus,
+} from './magnus.js';
 // settings.js imports renderList from this core (its toggleFocus re-renders the
 // list); re-export the binding so that import resolves here — keeping renderList
 // a core import and avoiding a settings↔list cycle.
@@ -243,7 +247,7 @@ function roomById(id) { return state.rooms.find((r) => r.id === id) || null; }
 // notification tap deep-links with contact="room:crew", so navigation must
 // validate against both (never trust an id from outside to pick a target).
 /** @param {string | null} id @returns {boolean} */
-function isValidTarget(id) {
+export function isValidTarget(id) {
   return state.contacts.some((c) => c.id === id) || state.rooms.some((r) => r.id === id);
 }
 
@@ -402,7 +406,7 @@ function showOffline() {
 }
 
 /** @param {string} path @returns {Promise<{response:Response,data:any} | null>} */
-async function boundedJSON(path) {
+export async function boundedJSON(path) {
   const ctrl = new AbortController();
   let timer;
   const request = (async () => {
@@ -590,11 +594,16 @@ function connectEvents() {
     state.lastContact = Date.now();
     setConnected(true);
   });
+  source.addEventListener('magnus', (ev) => {
+    state.lastContact = Date.now();
+    handleMagnusSSE(/** @type {MessageEvent} */ (ev).data);
+  });
   source.onopen = () => {
     reconnectDelay = 1000;   // healthy link — reset the backoff
     state.lastContact = Date.now();
     setConnected(true);
     refreshStatus();         // roster may have changed while we were away
+    if (state.view === 'magnus') void refreshMagnus();
     flushOutbox();           // drain anything queued during the outage
   };
   // Drive reconnection ourselves (capped backoff) rather than leaning on the
@@ -833,7 +842,9 @@ function showList() {
   document.documentElement.setAttribute('data-view', 'list');   // scenery on
   $('list-view').classList.remove('hidden');
   $('thread-view').classList.add('hidden');
+  $('magnus-view')?.classList.add('hidden');
   renderList();
+  updateNavActive();
   updateAttentionBanner();   // hidden on the list — rows carry the signal
   armScreensaver();          // #19(b): the list is the only view with scenery
   if (leavingThread) requestAnimationFrame(() => {
@@ -842,6 +853,24 @@ function showList() {
       .find((el) => /** @type {HTMLElement} */ (el).dataset.contactId === priorTarget));
     (row || $('list-heading')).focus();
   });
+}
+
+function showMagnus() {
+  const enteringMagnus = state.view !== 'magnus';
+  exitSelectMode();
+  clearAttachment();
+  state.view = 'magnus';
+  state.selected = null;
+  document.documentElement.setAttribute('data-view', 'magnus'); // solid ground
+  $('list-view').classList.add('hidden');
+  $('thread-view').classList.add('hidden');
+  $('magnus-view')?.classList.remove('hidden');
+  updateNavActive();
+  updateAttentionBanner();
+  wakeScreensaver();
+  renderMagnus();
+  void refreshMagnus();
+  if (enteringMagnus) requestAnimationFrame(() => $('magnus-heading')?.focus());
 }
 
 /** @param {string} id */
@@ -854,6 +883,8 @@ function openThread(id) {
   document.documentElement.setAttribute('data-view', 'thread');  // scenery off
   $('thread-view').classList.remove('hidden');
   $('list-view').classList.add('hidden');
+  $('magnus-view')?.classList.add('hidden');
+  updateNavActive();
   if (!document.hidden) markSeen(id);
   clearDeliveredNotifications();
   updateThreadHeader();
@@ -886,11 +917,27 @@ export function navigateToThread(id) {   // exported: list.js rows navigate thro
   openThread(id);
 }
 
+export function navigateToList() {
+  state.routeReady = true;
+  if (state.view === 'list') { showList(); return; }
+  history.pushState({ view: 'list' }, '', '#/');
+  showList();
+}
+
+export function navigateToMagnus() {
+  state.routeReady = true;
+  if (state.view === 'magnus') { showMagnus(); return; }
+  history.pushState({ view: 'magnus' }, '', '#/magnus');
+  showMagnus();
+}
+
 // Land on the view named by the URL — used by back/forward (popstate).
 function routeFromLocation() {
   state.routeReady = true;
   closeTransientSurfaces();
-  const m = (location.hash || '').match(/^#\/c\/(.+)$/);
+  const h = location.hash || '';
+  if (h === '#/magnus') { showMagnus(); return; }
+  const m = h.match(/^#\/c\/(.+)$/);
   const id = m ? decodeURIComponent(m[1]) : null;
   if (id && isValidTarget(id)) openThread(id);
   else showList();
@@ -902,11 +949,15 @@ function routeFromLocation() {
 // The id (from #/c/<id> or the legacy ?contact= param) is honoured only if it
 // is in the live roster.
 function restoreView() {
-  const m = (location.hash || '').match(/^#\/c\/(.+)$/);
+  const h = location.hash || '';
+  const m = h.match(/^#\/c\/(.+)$/);
   const param = new URLSearchParams(location.search).get('contact');
   const id = m ? decodeURIComponent(m[1]) : param;
   history.replaceState({ view: 'list' }, '', '#/');
-  if (id && isValidTarget(id)) {
+  if (h === '#/magnus') {
+    history.pushState({ view: 'magnus' }, '', '#/magnus');
+    showMagnus();
+  } else if (id && isValidTarget(id)) {
     // A warm-cache preview may already have painted this exact thread. Do not
     // use navigateToThread's same-thread fast path here: the authoritative
     // roster still has to establish the list baseline underneath the deep
@@ -922,7 +973,9 @@ function restoreView() {
 // what the cache can validate without rewriting the URL or consuming the route;
 // the first authoritative status response calls restoreView exactly once.
 function previewCachedRoute() {
-  const m = (location.hash || '').match(/^#\/c\/(.+)$/);
+  const h = location.hash || '';
+  if (h === '#/magnus') { showMagnus(); return; }
+  const m = h.match(/^#\/c\/(.+)$/);
   const param = new URLSearchParams(location.search).get('contact');
   const id = m ? decodeURIComponent(m[1]) : param;
   if (id && isValidTarget(id)) openThread(id);
@@ -935,6 +988,7 @@ function closeTransientSurfaces() {
   closeActionSheet();
   closeForwardSheet();
   closeTermSheet();
+  closeMagnusSheets();
   closeModal($('settings-sheet'));
   closeCompactConfirm();
 }

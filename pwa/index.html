@@ -59,6 +59,7 @@
     <!-- LIST VIEW — the conversation list; the home screen. -->
     <section id="list-view">
       <header class="list-header">
+        <button id="menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰</button>
         <img class="brand-logo" src="/icons/icon-192.png" alt="" width="30" height="30">
         <span id="list-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">bridge</span>
         <button id="focus-btn" title="Focus — only your recent chats" aria-pressed="false">Focus</button>
@@ -125,6 +126,90 @@
         </div>
       </footer>
     </section>
+
+    <!-- MAGNUS VIEW — mobile-first *magnus* roster (active, stopped, archived
+         conversations, reviews, and project coordination summaries). -->
+    <section id="magnus-view" class="hidden">
+      <header class="magnus-header">
+        <button id="magnus-menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰</button>
+        <span id="magnus-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">Magnus</span>
+        <span id="magnus-dnd-pill" class="magnus-pill magnus-pill-dnd hidden" role="status">DND</span>
+        <span id="magnus-attn-pill" class="magnus-pill magnus-pill-attn hidden" role="status"></span>
+        <button id="magnus-refresh" title="Refresh Magnus" aria-label="Refresh Magnus">↻</button>
+        <span id="conn-dot3" class="dot" role="img" aria-label="Disconnected"></span>
+      </header>
+      <div class="magnus-toolbar">
+        <input id="magnus-search" type="search" placeholder="Search agents, projects, expertise…"
+               autocomplete="off" aria-label="Search Magnus">
+        <div id="magnus-filters" class="magnus-filters" role="tablist" aria-label="Magnus filters">
+          <button class="magnus-chip active" data-filter="all" role="tab" aria-selected="true">All</button>
+          <button class="magnus-chip" data-filter="active" role="tab" aria-selected="false">Active</button>
+          <button class="magnus-chip" data-filter="stopped" role="tab" aria-selected="false">Stopped</button>
+          <button class="magnus-chip" data-filter="archived" role="tab" aria-selected="false">Archived</button>
+          <button class="magnus-chip" data-filter="reviews" role="tab" aria-selected="false">Reviews</button>
+        </div>
+      </div>
+      <div id="magnus-body" class="magnus-body">
+        <div id="magnus-state" class="magnus-state hidden" role="status" aria-live="polite"></div>
+        <div id="magnus-content"></div>
+      </div>
+    </section>
+
+    <!-- NAVIGATION DRAWER — slide-over menu from the hamburger button. -->
+    <div id="nav-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="nav-title">
+      <div class="drawer-backdrop" id="nav-backdrop"></div>
+      <nav class="drawer-panel" aria-label="Primary navigation">
+        <div class="drawer-header">
+          <img class="brand-logo" src="/icons/icon-192.png" alt="" width="28" height="28">
+          <span id="nav-title" class="brand-name">bridge</span>
+          <button id="nav-close" aria-label="Close menu">✕</button>
+        </div>
+        <div class="drawer-links">
+          <button id="nav-chats" class="drawer-item" type="button">
+            <span class="drawer-icon" aria-hidden="true">💬</span>
+            <span class="drawer-label">Chats</span>
+          </button>
+          <button id="nav-magnus" class="drawer-item" type="button">
+            <span class="drawer-icon" aria-hidden="true">🧭</span>
+            <span class="drawer-label">Magnus</span>
+            <span id="nav-magnus-badge" class="drawer-badge hidden"></span>
+          </button>
+          <button id="nav-settings" class="drawer-item" type="button">
+            <span class="drawer-icon" aria-hidden="true">⚙</span>
+            <span class="drawer-label">Settings</span>
+          </button>
+        </div>
+        <div id="nav-magnus-meta" class="drawer-footer"></div>
+      </nav>
+    </div>
+
+    <!-- MAGNUS AGENT DETAIL — read-only inspection sheet for any Magnus
+         conversation (stopped, archived, unbridged, or quick details). -->
+    <div id="magnus-agent-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="magnus-agent-title">
+      <div class="sheet-backdrop" id="magnus-agent-backdrop"></div>
+      <div class="sheet-panel magnus-detail-panel">
+        <div class="sheet-grip"></div>
+        <div class="sheet-header">
+          <span class="sheet-title" id="magnus-agent-title">Agent</span>
+          <button id="magnus-agent-close" class="magnus-sheet-close">Done</button>
+        </div>
+        <div id="magnus-agent-body" class="magnus-detail-body"></div>
+      </div>
+    </div>
+
+    <!-- MAGNUS REVIEW READER — on-demand bounded review round & findings. -->
+    <div id="magnus-review-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="magnus-review-title">
+      <div class="sheet-backdrop" id="magnus-review-backdrop"></div>
+      <div class="sheet-panel magnus-detail-panel">
+        <div class="sheet-grip"></div>
+        <div class="sheet-header">
+          <span class="sheet-title" id="magnus-review-title">Review</span>
+          <button id="magnus-review-close" class="magnus-sheet-close">Done</button>
+        </div>
+        <div id="magnus-review-rounds" class="magnus-round-bar hidden"></div>
+        <div id="magnus-review-body" class="magnus-detail-body"></div>
+      </div>
+    </div>
 
     <!-- Bubble action popover, two modes (app.js openActionSheet):
          · react mode (double-tap / double-click): the reaction row alone.
