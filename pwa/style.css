@@ -576,34 +576,74 @@ header {
 #term-btn:disabled,
 #stop-btn:disabled { opacity: 0.4; }
 
-.term-panel {
+.sheet-panel.term-panel {
   max-height: 82vh;
+  background: #060a07;
+  color: #39ff6a;
+  border-top: 1px solid rgba(57, 255, 106, 0.28);
+  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(57, 255, 106, 0.16);
+}
+.term-panel .sheet-grip {
+  background: rgba(57, 255, 106, 0.35);
+}
+.term-panel #term-title {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 16px;
+  color: #5dff87;
+  text-shadow: 0 0 8px rgba(57, 255, 106, 0.35);
 }
 .term-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 #term-refresh {
   background: none;
   border: none;
-  color: var(--accent, var(--attn));
-  font-size: 14px;
-  font-weight: 500;
-  padding: 6px 8px;
+  color: #39ff6a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 4px 8px;
 }
 #term-refresh:disabled { opacity: 0.45; }
+.term-panel #term-close {
+  flex: none;
+  background: none;
+  border: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #8ee5a4;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 4px 6px;
+}
 .term-output {
   margin: 8px 0 4px;
   padding: 12px;
   border-radius: 10px;
-  background: rgba(18, 18, 22, 0.92);
-  color: #e8e6df;
+  background-color: #030704;
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(57, 255, 106, 0.03) 0px,
+    rgba(57, 255, 106, 0.03) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  border: 1px solid rgba(57, 255, 106, 0.2);
+  box-shadow: inset 0 0 18px rgba(57, 255, 106, 0.08);
+  color: #39ff6a;
+  text-shadow: 0 0 5px rgba(57, 255, 106, 0.28);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.4;
-  white-space: pre;
-  overflow: auto;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-y: auto;
+  overflow-x: hidden;
   max-height: 58vh;
   -webkit-overflow-scrolling: touch;
 }
