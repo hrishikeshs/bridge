@@ -68,15 +68,25 @@ type SemanticEvent struct {
 }
 
 type semanticApproval struct {
-	RequestID   string
-	Kind        string
-	Permissions json.RawMessage
+	RequestID    string
+	Kind         string
+	Command      string
+	Cwd          string
+	Permissions  json.RawMessage
+	AutoApproved bool
 }
 
 var (
 	semanticApprovalMu sync.Mutex
 	semanticApprovals  = map[string]semanticApproval{} // contact id -> current request
 )
+
+func currentSemanticApproval(contactID string) (semanticApproval, bool) {
+	semanticApprovalMu.Lock()
+	defer semanticApprovalMu.Unlock()
+	pending, ok := semanticApprovals[contactID]
+	return pending, ok
+}
 
 func semanticApprovalPending(contactID string) bool {
 	semanticApprovalMu.Lock()
@@ -229,10 +239,17 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 		}
 		semanticApprovalMu.Lock()
 		previous, existed := semanticApprovals[c.ID]
+		sameRequest := existed && previous.RequestID == ev.RequestID
 		semanticApprovals[c.ID] = semanticApproval{
-			RequestID: ev.RequestID, Kind: ev.ApprovalKind, Permissions: ev.Permissions,
+			RequestID: ev.RequestID, Kind: ev.ApprovalKind,
+			Command: ev.Command, Cwd: ev.Cwd,
+			Permissions:  ev.Permissions,
+			AutoApproved: sameRequest && previous.AutoApproved,
 		}
 		semanticApprovalMu.Unlock()
+		if sameRequest && (previous.AutoApproved || isAutoApproveInflight(c.ID, "sem:"+ev.RequestID)) {
+			return true
+		}
 		caption := strings.TrimSpace(ev.Reason)
 		if caption == "" {
 			caption = strings.TrimSpace(ev.Command)
@@ -240,28 +257,40 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 		if caption == "" {
 			caption = "Codex wants your approval"
 		}
+		body := formatSemanticApproval(ev, caption)
+		if !sameRequest && tryAutoApproveSemanticPrompt(c, ev, caption, body) {
+			semanticApprovalMu.Lock()
+			if cur, ok := semanticApprovals[c.ID]; ok && cur.RequestID == ev.RequestID {
+				cur.AutoApproved = true
+				semanticApprovals[c.ID] = cur
+			}
+			semanticApprovalMu.Unlock()
+			return true
+		}
 		change := registry.MarkPrompt(c.ID, caption)
 		// Event delivery is at-least-once. A retry for the same request must not
 		// ring the phone again, while a genuinely newer request must refresh the
 		// card even when it happens to have the same human caption.
-		if existed && previous.RequestID == ev.RequestID && change == promptNoChange {
+		if sameRequest && change == promptNoChange {
 			return true
 		}
-		body := formatSemanticApproval(ev, caption)
 		Emit("attention", c.ID, c.Name, body)
 		notifyPush(c.Name+" needs you", caption, "attn-"+c.ID, c.ID)
 		markAttnPushed(c.ID)
 		return true
 	case SemanticEventApprovalResolved:
 		if resolveSemanticApproval(c.ID, ev.RequestID) {
+			wasOpen := c.PromptOpen
 			registry.SetPrompt(c.ID, false)
 			// The approval resolves inside the same Codex turn. Reassert working
 			// so roster reconciliation and the phone's activity indicator do not
 			// falsely show idle while the approved command resumes.
 			registry.SetHealth(c.ID, "working")
 			EmitTyping(c.ID, c.Name)
-			Emit("attention-clear", c.ID, c.Name, "")
-			clearAttnPush(c.ID, c.Name)
+			if wasOpen {
+				Emit("attention-clear", c.ID, c.Name, "")
+				clearAttnPush(c.ID, c.Name)
+			}
 			return true
 		}
 	}
@@ -341,6 +370,7 @@ func handleSemanticApprove(w http.ResponseWriter, r *http.Request, actor string)
 		Agent     string `json:"agent"`
 		RequestID string `json:"request_id"`
 		Decision  string `json:"decision"`
+		Learn     bool   `json:"learn"`
 	}
 	if json.Unmarshal(data, &req) != nil || !semanticDecisions[req.Decision] {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "decision-not-allowed"})
@@ -372,10 +402,18 @@ func handleSemanticApprove(w http.ResponseWriter, r *http.Request, actor string)
 		return
 	}
 	audit("semantic-approve", fmt.Sprintf("%s <- %s", c.Name, req.Decision), actor)
+	var learnedRule *AutoApproveRule
+	if req.Decision == "accept" || req.Decision == "acceptForSession" {
+		learnedRule = recordApprovedSemanticPrompt(c, pending, req.Learn)
+	}
 	// Transport acknowledgement means the decision reached the provider client,
 	// not that the provider resolved the request. Keep the card authoritative
 	// until a matching approval_resolved event owns SetPrompt(false),
 	// attention-clear, and notification replacement.
+	if learnedRule != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "learned_rule": learnedRule})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

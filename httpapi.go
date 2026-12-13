@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -211,7 +212,8 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	_ = json.Unmarshal(data, &req)
 	if req.ThreadID < 0 {
-		req.ThreadID = 0
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-thread"})
+		return
 	}
 
 	if strings.TrimSpace(req.Text) == "" {
@@ -222,6 +224,33 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too-long"})
 		return
 	}
+
+	// Authoritatively resolve the conversation and bind any thread_id to THAT
+	// exact room or contact BEFORE deriving quotes, participants, or claiming
+	// client_id — preventing cross-room / cross-agent quote leakage (WD-B4).
+	var targetRoom roomInfo
+	var targetContact *Contact
+	if isRoom(req.Agent) {
+		var okRoom bool
+		targetRoom, okRoom = resolveRoom(req.Agent)
+		if !okRoom {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown-room"})
+			return
+		}
+		if req.ThreadID > 0 && !validThreadRootForRoom(req.ThreadID, targetRoom) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-thread"})
+			return
+		}
+	} else {
+		targetContact = registry.Resolve(req.Agent)
+		if req.ThreadID > 0 {
+			if targetContact == nil || !validThreadRootForContact(req.ThreadID, targetContact.ID) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-thread"})
+				return
+			}
+		}
+	}
+
 	// An optional reply-quote. Clamp+sanitize it AUTHORITATIVELY here (the
 	// client's clamp is cosmetic): the excerpt is body-derived and must not be
 	// able to forge a provenance frame (H9). The quote rides INLINE in the
@@ -243,17 +272,12 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 	// @-mentioned members when named (or thread participants inside a thread, or
 	// all room members when unmentioned / @all), and emits one room event.
 	if isRoom(req.Agent) {
-		room, okRoom := resolveRoom(req.Agent)
-		if !okRoom {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown-room"})
-			return
-		}
 		if !claimClientID(req.ClientID) {
 			audit("send-duplicate-dropped", req.Text, id)
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
 			return
 		}
-		members := roomContacts(room)
+		members := roomContacts(targetRoom)
 		mentioned, mentionNames, mentionAll := extractRoomMentions(req.Text, members)
 		targets := members
 		if len(mentioned) > 0 && !mentionAll {
@@ -261,12 +285,12 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 		} else if !mentionAll && req.ThreadID > 0 {
 			targets = threadParticipantContacts(req.ThreadID, members)
 		}
-		fanoutContacts(targets, authConfig.UserMention, "phone", room.Name, deliverText, "", req.ThreadID)
+		fanoutContacts(targets, authConfig.UserMention, "phone", targetRoom.Name, deliverText, "", req.ThreadID)
 		releaseClientID(req.ClientID, true) // durably queued to every selected member
-		audit("send-room", room.Name+": "+req.Text, id)
-		roomHumanSpoke(room.ID) // a human message reopens every agent's speaking slot in this room
+		audit("send-room", targetRoom.Name+": "+req.Text, id)
+		roomHumanSpoke(targetRoom.ID) // a human message reopens every agent's speaking slot in this room
 		emitEvent(Event{
-			Type: "sent", Agent: room.ID, Name: room.Name, Text: req.Text,
+			Type: "sent", Agent: targetRoom.ID, Name: targetRoom.Name, Text: req.Text,
 			ClientID: req.ClientID, QuoteName: qName, QuoteExcerpt: qExcerpt,
 			ThreadID: req.ThreadID, AlsoChannel: req.AlsoChannel, Mentions: mentionNames,
 		})
@@ -286,7 +310,7 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	c := registry.Resolve(req.Agent)
+	c := targetContact
 	if c == nil || c.Status != "live" {
 		if c != nil {
 			registry.Queue(c.ID, MailMessage{From: authConfig.UserMention, Via: "phone", Text: deliverText, TS: nowUTC(), ThreadID: req.ThreadID})
@@ -321,6 +345,29 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 	})
 	dispatchPluginEvent("message.in", c, map[string]any{"text": req.Text, "via": "phone", "queued": false})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func threadableRootEventType(t string) bool {
+	return t == "sent" || t == "reply" || t == "peer" || t == "mention"
+}
+
+func validThreadRootForRoom(threadID int64, room roomInfo) bool {
+	root, ok := eventByID(threadID)
+	if !ok || root.ThreadID != 0 || !threadableRootEventType(root.Type) {
+		return false
+	}
+	if room.Kind == "project" {
+		return root.Agent == room.ID || slices.Contains(room.Members, root.Agent)
+	}
+	return root.Agent == room.ID
+}
+
+func validThreadRootForContact(threadID int64, contactID string) bool {
+	root, ok := eventByID(threadID)
+	if !ok || root.ThreadID != 0 || !threadableRootEventType(root.Type) {
+		return false
+	}
+	return root.Agent == contactID
 }
 
 // reactableType reports whether an event kind can carry a reaction — the inbound
@@ -494,6 +541,7 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	semantic := remoteUsesSemanticProtocol(c.ID)
+	semPending, hasSem := currentSemanticApproval(c.ID)
 	snap := latestOpenAttentionSnapshot(c.ID)
 	if snap == "" && !semantic {
 		snap = transportFor(c).Capture(c)
@@ -511,7 +559,11 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	var learnedRule *AutoApproveRule
 	if req.Key == "1" || req.Key == "2" {
-		learnedRule = recordApprovedPrompt(c, snap, req.Learn)
+		if semantic && hasSem {
+			learnedRule = recordApprovedSemanticPrompt(c, semPending, req.Learn)
+		} else {
+			learnedRule = recordApprovedPrompt(c, snap, req.Learn)
+		}
 	}
 	// A terminal/v1 approval is complete once its whitelisted key has been
 	// acknowledged by the transport. Clear the authoritative prompt state now,

@@ -138,9 +138,19 @@ async function refreshAutoApproveSettings() {
 /** @param {AutoApproveRule[]} rules */
 function syncRevokedRuleSet(rules) {
   if (!state.revokedRuleIds) state.revokedRuleIds = new Set();
+  const activeIds = new Set();
   for (const r of rules) {
-    if (!r.enabled) state.revokedRuleIds.add(r.id);
-    else state.revokedRuleIds.delete(r.id);
+    if (r.enabled) {
+      activeIds.add(r.id);
+      state.revokedRuleIds.delete(r.id);
+    } else {
+      state.revokedRuleIds.add(r.id);
+    }
+  }
+  for (const e of state.events) {
+    if (e.type === 'auto-approved' && e.rule_id && !activeIds.has(e.rule_id)) {
+      state.revokedRuleIds.add(e.rule_id);
+    }
   }
 }
 

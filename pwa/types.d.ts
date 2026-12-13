@@ -150,7 +150,7 @@ interface State {
   activeTurns: Set<string>;
   connected: boolean;
   pending: PendingMsg[];
-  guidance: { agent: string; until: number } | null;
+  guidance: { agent: string; name?: string; until: number } | null;
   lastContact: number | null;
   serverStarted: number | null;
   seenWake: number;

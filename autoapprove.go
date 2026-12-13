@@ -1,12 +1,18 @@
 package main
 
 // autoapprove.go — learned smart auto-approve for safe, project-scoped
-// permission prompts. Cuts down repetitive phone interruptions (e.g. "go test",
-// "git status", "node --test", "Read") after the user approves the same safe
-// pattern twice in a project (or taps "⚡ Approve & always allow"), while
-// enforcing strict multi-line shell/path denylists, a per-contact loop
-// circuit-breaker, quiet feed chips with 1-tap Revoke, and full wipe on
-// `bridge lockdown`.
+// permission prompts across terminal (v1) and structured semantic (v2) lanes.
+// Enforces:
+//   - bare trusted executable names with zero leading environment overrides,
+//   - canonical project-root containment (including symlink resolution) for
+//     every read-only tool and file/directory argument,
+//   - strict read-only per-command flag/subcommand grammars (rejecting mutating
+//     or output-writing flags like `go env -w`, `go fmt`, `git diff --output`,
+//     `sort -o`, `uniq IN OUT`, `rg --pre`, `find -fprint/-delete/-exec`),
+//   - per-contact loop circuit-breaker (max 5 consecutive auto-approvals in 2m
+//     without an intervening reply or human send),
+//   - quiet collapsed `auto-approved` feed chips with 1-tap Revoke and full
+//     wipe on `bridge lockdown`.
 
 import (
 	"crypto/sha256"
@@ -139,6 +145,15 @@ func waitAutoApproveForTest() {
 	autoApproveWG.Wait()
 }
 
+func isAutoApproveInflight(contactID, sig string) bool {
+	if contactID == "" || sig == "" {
+		return false
+	}
+	autoApproveMu.Lock()
+	defer autoApproveMu.Unlock()
+	return autoApproveInflight[contactID] == sig
+}
+
 // clearAllAutoApprove wipes all learned rules and disables pending streaks
 // (invoked by `bridge lockdown` and Settings "Clear all").
 func clearAllAutoApprove() {
@@ -177,18 +192,7 @@ func projectDisplayName(projectDir string) string {
 	return base
 }
 
-// recordApprovedPrompt records a human affirmative approval ("1" or "2") on c's
-// open prompt snapshot. When forceLearn is true ("⚡ Approve & always allow"),
-// a safe pattern graduates immediately; otherwise it graduates once Approvals
-// reaches autoApproveDefaultThreshold (2) and returns the newly-graduated rule.
-func recordApprovedPrompt(c *Contact, snapshot string, forceLearn bool) *AutoApproveRule {
-	if c == nil || snapshot == "" {
-		return nil
-	}
-	cand, ok := extractSafePromptCandidate(c, snapshot)
-	if !ok {
-		return nil
-	}
+func recordApprovedCandidate(cand safePromptCandidate, forceLearn bool) *AutoApproveRule {
 	id := autoApproveRuleID(cand.ProjectDir, cand.Kind, cand.Pattern)
 	now := nowUTC()
 
@@ -232,16 +236,33 @@ func recordApprovedPrompt(c *Contact, snapshot string, forceLearn bool) *AutoApp
 	return nil
 }
 
-// matchAutoApproveRule checks whether snapshot matches an active graduated rule
-// for c's project and respects the per-contact loop circuit-breaker.
-func matchAutoApproveRule(c *Contact, snapshot, sig string) (*AutoApproveRule, bool) {
-	if c == nil || c.Status != "live" || snapshot == "" {
-		return nil, false
+// recordApprovedPrompt records a human affirmative approval ("1" or "2") on c's
+// open terminal prompt snapshot.
+func recordApprovedPrompt(c *Contact, snapshot string, forceLearn bool) *AutoApproveRule {
+	if c == nil || snapshot == "" {
+		return nil
 	}
 	cand, ok := extractSafePromptCandidate(c, snapshot)
 	if !ok {
-		return nil, false
+		return nil
 	}
+	return recordApprovedCandidate(cand, forceLearn)
+}
+
+// recordApprovedSemanticPrompt records a human affirmative approval on a
+// protocol-v2 structured semantic approval request.
+func recordApprovedSemanticPrompt(c *Contact, pending semanticApproval, forceLearn bool) *AutoApproveRule {
+	if c == nil {
+		return nil
+	}
+	cand, ok := extractSafeSemanticCandidate(c, pending.Command, pending.Cwd, pending.Kind, pending.Permissions)
+	if !ok {
+		return nil
+	}
+	return recordApprovedCandidate(cand, forceLearn)
+}
+
+func matchAutoApproveCandidate(c *Contact, cand safePromptCandidate, sig string) (*AutoApproveRule, bool) {
 	id := autoApproveRuleID(cand.ProjectDir, cand.Kind, cand.Pattern)
 	now := promptNow()
 
@@ -253,7 +274,7 @@ func matchAutoApproveRule(c *Contact, snapshot, sig string) (*AutoApproveRule, b
 	}
 	if inflightSig, busy := autoApproveInflight[c.ID]; busy {
 		if inflightSig == sig {
-			return nil, true // already dispatching key "1" for this exact dialog
+			return nil, true
 		}
 		return nil, false
 	}
@@ -261,8 +282,6 @@ func matchAutoApproveRule(c *Contact, snapshot, sig string) (*AutoApproveRule, b
 	if rule == nil || !rule.Graduated || !rule.Enabled {
 		return nil, false
 	}
-	// Circuit-breaker: cap consecutive auto-approvals without an intervening
-	// agent reply or human send so a stuck tool loop always surfaces to the user.
 	st := autoApproveStreaks[c.ID]
 	if st.count > 0 && now.Sub(st.since) <= autoApproveLoopWindow {
 		if st.count >= autoApproveLoopLimit {
@@ -283,16 +302,25 @@ func matchAutoApproveRule(c *Contact, snapshot, sig string) (*AutoApproveRule, b
 	return &cp, true
 }
 
-// tryAutoApprovePrompt intercepts raiseOrRefreshPrompt when an active learned
-// rule matches. Returns true when handled (or already in flight), false when
-// normal manual attention card + Web Push should proceed.
+func matchAutoApproveRule(c *Contact, snapshot, sig string) (*AutoApproveRule, bool) {
+	if c == nil || c.Status != "live" || snapshot == "" {
+		return nil, false
+	}
+	cand, ok := extractSafePromptCandidate(c, snapshot)
+	if !ok {
+		return nil, false
+	}
+	return matchAutoApproveCandidate(c, cand, sig)
+}
+
+// tryAutoApprovePrompt intercepts terminal raiseOrRefreshPrompt when an active
+// learned rule matches.
 func tryAutoApprovePrompt(c *Contact, snapshot, caption, sig string) bool {
 	rule, handled := matchAutoApproveRule(c, snapshot, sig)
 	if !handled {
 		return false
 	}
 	if rule == nil {
-		// Already in-flight for (c.ID, sig).
 		return true
 	}
 
@@ -330,6 +358,58 @@ func tryAutoApprovePrompt(c *Contact, snapshot, caption, sig string) bool {
 			RulePattern: r.Label,
 		})
 	}(c, *rule, snapshot, caption, sig)
+
+	return true
+}
+
+// tryAutoApproveSemanticPrompt intercepts structured protocol-v2
+// SemanticEventApprovalRequested events when an active learned rule matches.
+func tryAutoApproveSemanticPrompt(c *Contact, ev SemanticEvent, caption, body string) bool {
+	if c == nil || c.Status != "live" || ev.RequestID == "" {
+		return false
+	}
+	cand, ok := extractSafeSemanticCandidate(c, ev.Command, ev.Cwd, ev.ApprovalKind, ev.Permissions)
+	if !ok {
+		return false
+	}
+	sig := "sem:" + ev.RequestID
+	rule, handled := matchAutoApproveCandidate(c, cand, sig)
+	if !handled {
+		return false
+	}
+	if rule == nil {
+		return true
+	}
+
+	autoApproveWG.Add(1)
+	go func(contact *Contact, r AutoApproveRule, capLine, bodyText, signature string) {
+		defer autoApproveWG.Done()
+		defer func() {
+			autoApproveMu.Lock()
+			if autoApproveInflight[contact.ID] == signature {
+				delete(autoApproveInflight, contact.ID)
+			}
+			autoApproveMu.Unlock()
+		}()
+
+		if err := deliverLegacySemanticApproval(contact, "1"); err != nil {
+			audit("auto-approve-failed", contact.Name+": "+err.Error(), "daemon")
+			registry.MarkPrompt(contact.ID, capLine)
+			Emit("attention", contact.ID, contact.Name, bodyText)
+			notifyPush(contact.Name+" needs you", capLine, "attn-"+contact.ID, contact.ID)
+			markAttnPushed(contact.ID)
+			return
+		}
+		audit("auto-approve", contact.Name+" <- accept ("+r.Pattern+")", "daemon")
+		emitEvent(Event{
+			Type:        "auto-approved",
+			Agent:       contact.ID,
+			Name:        contact.Name,
+			Text:        capLine,
+			RuleID:      r.ID,
+			RulePattern: r.Label,
+		})
+	}(c, *rule, caption, body, sig)
 
 	return true
 }
@@ -446,6 +526,160 @@ func handleAutoApprovePost(w http.ResponseWriter, r *http.Request, id string) {
 }
 
 // ---------------------------------------------------------------------------
+// Canonical Project-Root Path Containment (with Symlink Resolution)
+// ---------------------------------------------------------------------------
+
+func resolvePathWithExistingAncestor(absPath string) (string, bool) {
+	cleaned := filepath.Clean(absPath)
+	if !filepath.IsAbs(cleaned) {
+		return "", false
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return "", false
+				}
+				return "", false
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), true
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			res := cur
+			for i := len(suffix) - 1; i >= 0; i-- {
+				res = filepath.Join(res, suffix[i])
+			}
+			return filepath.Clean(res), true
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func canonicalHomeRoot() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	if resolved, ok := resolvePathWithExistingAncestor(home); ok {
+		return resolved
+	}
+	return filepath.Clean(home)
+}
+
+func canonicalAutoApproveProjectRoot(rawDir string) (string, bool) {
+	p := canonicalProjectDir(rawDir)
+	if p == "" || !filepath.IsAbs(p) {
+		return "", false
+	}
+	resolved, ok := resolvePathWithExistingAncestor(p)
+	if !ok || resolved == "" || resolved == "/" {
+		return "", false
+	}
+	if home := canonicalHomeRoot(); home != "" && resolved == home {
+		return "", false
+	}
+	return resolved, true
+}
+
+func expandTargetPath(baseDir, raw string) (string, bool) {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.Contains(t, "://") {
+		return "", false
+	}
+	for i := 0; i < len(t); i++ {
+		if t[i] < 0x20 || t[i] == 0x7f {
+			return "", false
+		}
+	}
+	if t == "~" || strings.HasPrefix(t, "~/") {
+		home := canonicalHomeRoot()
+		if home == "" {
+			return "", false
+		}
+		if t == "~" {
+			t = home
+		} else {
+			t = filepath.Join(home, t[2:])
+		}
+	} else if strings.HasPrefix(t, "~") {
+		// Reject ~otheruser expansion.
+		return "", false
+	}
+	if filepath.IsAbs(t) {
+		return filepath.Clean(t), true
+	}
+	if baseDir == "" || !filepath.IsAbs(baseDir) {
+		return "", false
+	}
+	return filepath.Join(baseDir, t), true
+}
+
+func resolveSubdirInsideProject(projRoot, baseDir, rawTarget string) (string, bool) {
+	if projRoot == "" || containsSensitiveTarget(rawTarget) {
+		return "", false
+	}
+	absTarget, ok := expandTargetPath(baseDir, rawTarget)
+	if !ok {
+		return "", false
+	}
+	realTarget, ok := resolvePathWithExistingAncestor(absTarget)
+	if !ok || containsSensitiveTarget(realTarget) {
+		return "", false
+	}
+	if realTarget == projRoot || strings.HasPrefix(realTarget, projRoot+string(filepath.Separator)) {
+		return realTarget, true
+	}
+	return "", false
+}
+
+func isPathInsideProject(projRoot, baseDir, rawTarget string) bool {
+	_, ok := resolveSubdirInsideProject(projRoot, baseDir, rawTarget)
+	return ok
+}
+
+// isGlobOrPathInsideProject strips trailing wildcard segments (e.g. "test/*.js"
+// -> "test") and verifies the static target directory/path stays inside projRoot
+// with no escaping ".." segments.
+func isGlobOrPathInsideProject(projRoot, baseDir, raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" || containsSensitiveTarget(t) {
+		return false
+	}
+	wildcardIdx := strings.IndexAny(t, "*?[")
+	if wildcardIdx < 0 {
+		return isPathInsideProject(projRoot, baseDir, t)
+	}
+	// Reject any ".." anywhere after a wildcard too (e.g. "*/../../etc/passwd").
+	for _, seg := range strings.Split(strings.ReplaceAll(t, "\\", "/"), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	prefix := t[:wildcardIdx]
+	if slash := strings.LastIndex(prefix, "/"); slash >= 0 {
+		prefix = prefix[:slash]
+		if prefix == "" {
+			prefix = "/"
+		}
+	} else {
+		prefix = "."
+	}
+	return isPathInsideProject(projRoot, baseDir, prefix)
+}
+
+// ---------------------------------------------------------------------------
 // Prompt Subject Extraction & Strict Safety Classifier
 // ---------------------------------------------------------------------------
 
@@ -453,28 +687,69 @@ var (
 	numberedOptLineRe = regexp.MustCompile(`^\s*(?:[❯›>]\s*)?([1-4])\.\s*(.+?)\s*$`)
 	claudeToolStartRe = regexp.MustCompile(`^[⏺\s]*([A-Z][A-Za-z0-9_]*)\((.*)$`)
 	wantsToRunRe      = regexp.MustCompile(`(?i)\bwants to run:\s*(.+)$`)
-	safeEnvAssignRe   = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)=(.*)$`)
+	envVarNameRe      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 )
+
+func extractSafeSemanticCandidate(c *Contact, cmd, cwd, kind string, perms json.RawMessage) (safePromptCandidate, bool) {
+	var zero safePromptCandidate
+	if c == nil || strings.TrimSpace(cmd) == "" {
+		return zero, false
+	}
+	// Never auto-approve elevated permission profile requests.
+	if strings.EqualFold(strings.TrimSpace(kind), "permissions") {
+		return zero, false
+	}
+	if trimmedPerms := strings.TrimSpace(string(perms)); trimmedPerms != "" && trimmedPerms != "null" && trimmedPerms != "{}" {
+		return zero, false
+	}
+	projRoot, ok := canonicalAutoApproveProjectRoot(c.Directory)
+	if !ok {
+		return zero, false
+	}
+	baseDir := projRoot
+	if strings.TrimSpace(cwd) != "" {
+		sub, okSub := resolveSubdirInsideProject(projRoot, projRoot, cwd)
+		if !okSub {
+			return zero, false
+		}
+		baseDir = sub
+	}
+	pat, ok := classifySafeShellCommandInProject(cmd, projRoot, baseDir)
+	if !ok {
+		return zero, false
+	}
+	return safePromptCandidate{
+		ProjectDir:  projRoot,
+		ProjectName: projectDisplayName(projRoot),
+		Kind:        "cmd",
+		Pattern:     pat,
+		Label:       pat,
+	}, true
+}
 
 func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidate, bool) {
 	var zero safePromptCandidate
-	if c == nil || !looksLikePrompt(snapshot) {
+	if c == nil {
 		return zero, false
 	}
+	projRoot, okProj := canonicalAutoApproveProjectRoot(c.Directory)
+	if !okProj {
+		return zero, false
+	}
+	projName := projectDisplayName(projRoot)
+
 	lines := promptTailWindow(snapshot, 26)
 	if len(lines) == 0 {
 		return zero, false
 	}
 	tailLow := strings.ToLower(strings.Join(lines, "\n"))
-	// Never auto-approve workspace or folder trust prompts.
 	if strings.Contains(tailLow, "accessing workspace:") ||
 		strings.Contains(tailLow, "do you trust") ||
 		strings.Contains(tailLow, "yes, i trust") {
 		return zero, false
 	}
 
-	// Locate the active numbered option group at the bottom and verify option 1
-	// literally starts with "Yes" (since auto-approve sends key "1").
+	// Verify active numbered option 1 literally starts with "Yes".
 	opt1Idx := -1
 	opt1Body := ""
 	lastNum := 0
@@ -498,7 +773,16 @@ func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidat
 		return zero, false
 	}
 
-	// Step upward past blank rows and question chrome right above option 1.
+	// Structured semantic approval card format ("Command: ..." / "Directory: ..."):
+	// does not carry a terminal cursor character when emitted via semantic.go,
+	// while terminal snapshots must satisfy looksLikePrompt(snapshot).
+	if cand, handled := extractFormattedSemanticCardCandidate(lines[:opt1Idx], projRoot, projName); handled {
+		return cand, cand.Pattern != ""
+	}
+	if !looksLikePrompt(snapshot) {
+		return zero, false
+	}
+
 	endIdx := opt1Idx
 	for endIdx > 0 {
 		t := strings.TrimSpace(lines[endIdx-1])
@@ -517,22 +801,16 @@ func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidat
 		return zero, false
 	}
 
-	projDir := canonicalProjectDir(c.Directory)
-	if projDir == "" {
-		projDir = strings.TrimSpace(c.Directory)
-	}
-	projName := projectDisplayName(projDir)
-
 	// 1. Antigravity: "Requesting permission for:\n   <full multi-line command>"
 	for i := endIdx - 1; i >= 0; i-- {
 		if strings.Contains(strings.ToLower(lines[i]), "requesting permission for:") {
 			full := joinNonEmptyLines(lines[i+1 : endIdx])
-			pat, ok := classifySafeShellCommand(full)
+			pat, ok := classifySafeShellCommandInProject(full, projRoot, projRoot)
 			if !ok {
 				return zero, false
 			}
 			return safePromptCandidate{
-				ProjectDir: projDir, ProjectName: projName,
+				ProjectDir: projRoot, ProjectName: projName,
 				Kind: "cmd", Pattern: pat, Label: pat,
 			}, true
 		}
@@ -548,18 +826,18 @@ func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidat
 					parts = append(parts, cont)
 				}
 			}
-			pat, ok := classifySafeShellCommand(strings.Join(parts, " "))
+			pat, ok := classifySafeShellCommandInProject(strings.Join(parts, " "), projRoot, projRoot)
 			if !ok {
 				return zero, false
 			}
 			return safePromptCandidate{
-				ProjectDir: projDir, ProjectName: projName,
+				ProjectDir: projRoot, ProjectName: projName,
 				Kind: "cmd", Pattern: pat, Label: pat,
 			}, true
 		}
 	}
 
-	// 3. Claude tool header: "⏺ Bash(...)" or "⏺ Read(...)" (including multi-line args)
+	// 3. Claude tool header: "⏺ Bash(...)" or "⏺ Read(...)"
 	for i := endIdx - 1; i >= 0; i-- {
 		t := strings.TrimSpace(lines[i])
 		m := claudeToolStartRe.FindStringSubmatch(t)
@@ -581,18 +859,18 @@ func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidat
 		}
 		inner := strings.TrimSpace(strings.TrimSuffix(joinedArgs, ")"))
 		if toolName == "Bash" {
-			pat, ok := classifySafeShellCommand(inner)
+			pat, ok := classifySafeShellCommandInProject(inner, projRoot, projRoot)
 			if !ok {
 				return zero, false
 			}
 			return safePromptCandidate{
-				ProjectDir: projDir, ProjectName: projName,
+				ProjectDir: projRoot, ProjectName: projName,
 				Kind: "cmd", Pattern: pat, Label: pat,
 			}, true
 		}
-		if isSafeReadOnlyTool(toolName) && !containsSensitiveTarget(inner) {
+		if validateSafeReadToolArgs(toolName, inner, projRoot) {
 			return safePromptCandidate{
-				ProjectDir: projDir, ProjectName: projName,
+				ProjectDir: projRoot, ProjectName: projName,
 				Kind: "tool", Pattern: toolName, Label: toolName + " tool",
 			}, true
 		}
@@ -608,18 +886,73 @@ func extractSafePromptCandidate(c *Contact, snapshot string) (safePromptCandidat
 					parts = append(parts, cont)
 				}
 			}
-			pat, ok := classifySafeShellCommand(strings.Join(parts, " "))
+			pat, ok := classifySafeShellCommandInProject(strings.Join(parts, " "), projRoot, projRoot)
 			if !ok {
 				return zero, false
 			}
 			return safePromptCandidate{
-				ProjectDir: projDir, ProjectName: projName,
+				ProjectDir: projRoot, ProjectName: projName,
 				Kind: "cmd", Pattern: pat, Label: pat,
 			}, true
 		}
 	}
 
 	return zero, false
+}
+
+// extractFormattedSemanticCardCandidate parses formatSemanticApproval output:
+//
+//	<caption>
+//	Command: <cmd>       (optional when caption itself is the command)
+//	Directory: <cwd>     (optional)
+func extractFormattedSemanticCardCandidate(headerLines []string, projRoot, projName string) (safePromptCandidate, bool) {
+	var zero safePromptCandidate
+	cmd := ""
+	cwd := ""
+	hasSemanticChrome := false
+	nonEmpty := []string{}
+	for _, ln := range headerLines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "Command: ") {
+			cmd = strings.TrimSpace(strings.TrimPrefix(t, "Command: "))
+			hasSemanticChrome = true
+			continue
+		}
+		if strings.HasPrefix(t, "Directory: ") {
+			cwd = strings.TrimSpace(strings.TrimPrefix(t, "Directory: "))
+			hasSemanticChrome = true
+			continue
+		}
+		nonEmpty = append(nonEmpty, t)
+	}
+	if !hasSemanticChrome {
+		return zero, false
+	}
+	if cmd == "" && len(nonEmpty) == 1 {
+		cmd = nonEmpty[0]
+	}
+	if cmd == "" {
+		return zero, true
+	}
+	baseDir := projRoot
+	if cwd != "" {
+		sub, okSub := resolveSubdirInsideProject(projRoot, projRoot, cwd)
+		if !okSub {
+			return zero, true
+		}
+		baseDir = sub
+	}
+	pat, ok := classifySafeShellCommandInProject(cmd, projRoot, baseDir)
+	if !ok {
+		return zero, true
+	}
+	return safePromptCandidate{
+		ProjectDir: projRoot, ProjectName: projName,
+		Kind: "cmd", Pattern: pat, Label: pat,
+	}, true
 }
 
 func joinNonEmptyLines(lines []string) string {
@@ -632,33 +965,178 @@ func joinNonEmptyLines(lines []string) string {
 	return strings.Join(parts, " ")
 }
 
-func isSafeReadOnlyTool(toolName string) bool {
+// validateSafeReadToolArgs enforces canonical project-root containment on
+// Read / LS / View / Glob / Grep tool invocations.
+func validateSafeReadToolArgs(toolName, inner, projRoot string) bool {
 	switch toolName {
-	case "Read", "Grep", "Glob", "LS", "View":
-		return true
+	case "Read", "LS", "View", "Glob", "Grep":
 	default:
 		return false
 	}
+	arg := strings.TrimSpace(inner)
+	if arg == "" || len(arg) > 300 || containsSensitiveTarget(arg) {
+		return false
+	}
+	if strings.ContainsAny(arg, "`\r\n") || strings.Contains(arg, "$(") || strings.Contains(arg, "${") {
+		return false
+	}
+
+	// Split comma-separated fields respecting single/double quotes so both bare
+	// `Read(internal/foo.go)` and `Grep(pattern="foo", path="internal")` parse.
+	fields, ok := splitToolFields(arg)
+	if !ok || len(fields) == 0 {
+		return false
+	}
+
+	switch toolName {
+	case "Read", "LS", "View":
+		checkedPath := false
+		for _, f := range fields {
+			k, v, hasKey := splitToolKeyValue(f)
+			if hasKey {
+				switch k {
+				case "file_path", "path", "directory", "dir", "target":
+					if !isPathInsideProject(projRoot, projRoot, v) {
+						return false
+					}
+					checkedPath = true
+				case "offset", "limit", "start_line", "end_line":
+					// harmless integer windowing params
+				default:
+					return false
+				}
+			} else {
+				if !isPathInsideProject(projRoot, projRoot, v) {
+					return false
+				}
+				checkedPath = true
+			}
+		}
+		return checkedPath
+
+	case "Glob":
+		checked := false
+		for _, f := range fields {
+			k, v, hasKey := splitToolKeyValue(f)
+			if hasKey {
+				switch k {
+				case "pattern", "glob", "path", "directory", "dir":
+					if !isGlobOrPathInsideProject(projRoot, projRoot, v) {
+						return false
+					}
+					checked = true
+				default:
+					return false
+				}
+			} else {
+				if !isGlobOrPathInsideProject(projRoot, projRoot, v) {
+					return false
+				}
+				checked = true
+			}
+		}
+		return checked
+
+	case "Grep":
+		for i, f := range fields {
+			k, v, hasKey := splitToolKeyValue(f)
+			if hasKey {
+				switch k {
+				case "path", "directory", "dir", "file_path", "include", "glob":
+					if !isGlobOrPathInsideProject(projRoot, projRoot, v) {
+						return false
+					}
+				case "pattern", "query", "type", "output_mode", "case_insensitive":
+					// non-path search pattern/options
+				default:
+					return false
+				}
+			} else if i > 0 {
+				// 1st positional arg is pattern; 2nd+ positional args are target paths.
+				if !isGlobOrPathInsideProject(projRoot, projRoot, v) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
-var blockedEnvVars = map[string]bool{
-	"LD_PRELOAD":            true,
-	"LD_LIBRARY_PATH":       true,
-	"DYLD_INSERT_LIBRARIES": true,
-	"DYLD_LIBRARY_PATH":     true,
-	"PATH":                  true,
-	"HOME":                  true,
-	"BASH_ENV":              true,
-	"ENV":                   true,
-	"ZDOTDIR":               true,
-	"GIT_SSH_COMMAND":       true,
-	"GIT_ASKPASS":           true,
-	"SSH_AUTH_SOCK":         true,
-	"NODE_OPTIONS":          true,
-	"PYTHONPATH":            true,
-	"PYTHONSTARTUP":         true,
-	"RUBYOPT":               true,
-	"PERL5OPT":              true,
+func splitToolFields(s string) ([]string, bool) {
+	var fields []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case ',':
+			if t := strings.TrimSpace(cur.String()); t != "" {
+				fields = append(fields, t)
+			}
+			cur.Reset()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	if t := strings.TrimSpace(cur.String()); t != "" {
+		fields = append(fields, t)
+	}
+	return fields, true
+}
+
+func splitToolKeyValue(field string) (string, string, bool) {
+	for _, sep := range []string{"=", ":"} {
+		idx := strings.Index(field, sep)
+		if idx <= 0 {
+			continue
+		}
+		// Do not misparse Windows drive or git "HEAD:path" as a named parameter:
+		// tool parameter names are lowercase snake_case identifiers.
+		key := strings.TrimSpace(field[:idx])
+		validKey := len(key) > 0
+		for i := 0; i < len(key); i++ {
+			c := key[i]
+			if !((c >= 'a' && c <= 'z') || c == '_') {
+				validKey = false
+				break
+			}
+		}
+		if validKey {
+			val := strings.Trim(strings.TrimSpace(field[idx+1:]), `"'`)
+			return key, val, true
+		}
+	}
+	return "", strings.Trim(strings.TrimSpace(field), `"'`), false
 }
 
 var deniedBinaries = map[string]bool{
@@ -675,14 +1153,18 @@ var deniedBinaries = map[string]bool{
 	"docker": true, "podman": true, "kubectl": true, "helm": true, "terraform": true,
 	"gcloud": true, "aws": true, "az": true, "gh": true,
 	"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "csh": true, "ksh": true,
-	"eval": true, "exec": true, "source": true, "xargs": true, "nohup": true,
+	"eval": true, "exec": true, "source": true, "xargs": true, "nohup": true, "env": true,
 	"tmux": true, "screen": true, "crontab": true, "at": true,
-	"python": true, "python3": true, "perl": true, "ruby": true, "php": true, "lua": true, "awk": true,
+	"python": true, "python3": true, "perl": true, "ruby": true, "php": true, "lua": true, "awk": true, "sed": true,
 }
 
-// classifySafeShellCommand validates a full single-command invocation and
-// returns its canonical learnable prefix (e.g. "go test", "git status", "rg").
-func classifySafeShellCommand(raw string) (string, bool) {
+func classifySafeShellCommandInProject(raw, projRoot, baseDir string) (string, bool) {
+	if projRoot == "" {
+		return "", false
+	}
+	if baseDir == "" {
+		baseDir = projRoot
+	}
 	cmd := strings.TrimSpace(raw)
 	if cmd == "" || len(cmd) > 300 {
 		return "", false
@@ -698,50 +1180,26 @@ func classifySafeShellCommand(raw string) (string, bool) {
 		return "", false
 	}
 
-	idx := 0
-	for idx < len(tokens) {
-		m := safeEnvAssignRe.FindStringSubmatch(tokens[idx])
-		if m == nil {
-			break
-		}
-		if blockedEnvVars[m[1]] || containsSensitiveTarget(m[2]) {
-			return "", false
-		}
-		idx++
-	}
-	if idx >= len(tokens) {
+	// WD-B1: Reject ALL leading VAR=val environment assignments and require a
+	// bare trusted executable name with zero path separators ('/' or '\') and no
+	// leading dot. This prevents `/tmp/git diff`, `./git`, `GIT_EXTERNAL_DIFF=...`,
+	// `GOFLAGS=-exec=...`, and `NODE_PATH=...` bypasses.
+	bin := tokens[0]
+	if bin == "" || strings.Contains(bin, "=") || strings.ContainsAny(bin, "/\\") ||
+		strings.HasPrefix(bin, ".") || deniedBinaries[bin] {
 		return "", false
 	}
 
-	binTok := tokens[idx]
-	// Reject relative script execution ("./run.sh", "../x") or traversal.
-	if strings.HasPrefix(binTok, ".") || strings.Contains(binTok, "..") {
-		return "", false
-	}
-	bin := filepath.Base(binTok)
-	if bin == "" || bin == "." || bin == "/" || deniedBinaries[bin] {
-		return "", false
-	}
-
-	args := tokens[idx+1:]
+	args := tokens[1:]
 	for _, arg := range args {
 		if containsSensitiveTarget(arg) {
 			return "", false
 		}
-		lowArg := strings.ToLower(arg)
-		// Block inline eval / exec flags across all binaries.
-		if lowArg == "-c" || lowArg == "--eval" || lowArg == "-exec" ||
-			lowArg == "-execdir" || lowArg == "-ok" || lowArg == "-delete" {
-			return "", false
-		}
 	}
 
-	return deriveSafeCommandPattern(bin, args)
+	return deriveSafeCommandPatternInProject(bin, args, projRoot, baseDir)
 }
 
-// tokenizeSimpleShell splits a single command into words while rejecting ALL
-// compound operators, pipes, redirections, subshells, backticks, $()/${}
-// expansions, and unclosed quotes.
 func tokenizeSimpleShell(s string) ([]string, bool) {
 	var tokens []string
 	var cur strings.Builder
@@ -820,7 +1278,9 @@ func containsSensitiveTarget(s string) bool {
 		return false
 	}
 	low := strings.ToLower(s)
-	// Reject parent-directory traversal segments.
+	if strings.Contains(low, ".git/hooks") || strings.Contains(low, ".git/config") {
+		return true
+	}
 	for _, seg := range strings.FieldsFunc(low, func(r rune) bool {
 		return r == '/' || r == '\\' || r == ':' || r == '=' || r == ','
 	}) {
@@ -844,22 +1304,76 @@ func containsSensitiveTarget(s string) bool {
 	return false
 }
 
-func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
+func hasOnlyShortFlags(arg, allowedChars string) bool {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		if !strings.ContainsRune(allowedChars, rune(arg[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGitArgInProject(projRoot, baseDir, arg string, afterDoubleDash bool) bool {
+	if arg == "" || strings.HasPrefix(arg, ":(") {
+		return false
+	}
+	if afterDoubleDash {
+		return isGlobOrPathInsideProject(projRoot, baseDir, arg)
+	}
+	if strings.HasPrefix(arg, "-") {
+		low := strings.ToLower(arg)
+		if low == "-o" || strings.HasPrefix(low, "-o") ||
+			low == "--output" || strings.HasPrefix(low, "--output=") ||
+			low == "--ext-diff" || low == "--textconv" || low == "--no-index" ||
+			strings.HasPrefix(low, "--git-dir") || strings.HasPrefix(low, "--work-tree") ||
+			strings.HasPrefix(low, "--exec") {
+			return false
+		}
+		return true
+	}
+	// Commit:path syntax like "HEAD:internal/foo.go"
+	if colon := strings.Index(arg, ":"); colon >= 0 {
+		pathPart := arg[colon+1:]
+		if pathPart == "" {
+			return true
+		}
+		return isPathInsideProject(projRoot, baseDir, pathPart)
+	}
+	// Explicit path-like tokens (leading '/', '~', '.') must live in projRoot.
+	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.HasPrefix(arg, ".") {
+		return isGlobOrPathInsideProject(projRoot, baseDir, arg)
+	}
+	return true
+}
+
+func deriveSafeCommandPatternInProject(bin string, args []string, projRoot, baseDir string) (string, bool) {
 	switch bin {
 	case "git":
 		subIdx := 0
 		for subIdx < len(args) {
 			a := args[subIdx]
 			if a == "-C" {
-				if subIdx+1 >= len(args) || containsSensitiveTarget(args[subIdx+1]) {
+				if subIdx+1 >= len(args) {
 					return "", false
 				}
+				subDir, okSub := resolveSubdirInsideProject(projRoot, baseDir, args[subIdx+1])
+				if !okSub {
+					return "", false
+				}
+				baseDir = subDir
 				subIdx += 2
 				continue
 			}
-			if a == "--no-pager" || a == "-p" {
+			if a == "--no-pager" {
 				subIdx++
 				continue
+			}
+			// Reject all other pre-subcommand git flags (-c, --git-dir, --exec-path, etc.).
+			if strings.HasPrefix(a, "-") {
+				return "", false
 			}
 			break
 		}
@@ -870,15 +1384,30 @@ func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
 		rest := args[subIdx+1:]
 		switch sub {
 		case "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "grep", "describe", "shortlog":
+			afterDD := false
+			for _, r := range rest {
+				if r == "--" {
+					afterDD = true
+					continue
+				}
+				if !validateGitArgInProject(projRoot, baseDir, r, afterDD) {
+					return "", false
+				}
+			}
 			return "git " + sub, true
 		case "worktree":
-			if len(rest) > 0 && rest[0] == "list" {
+			if len(rest) == 1 && rest[0] == "list" {
+				return "git worktree list", true
+			}
+			if len(rest) == 2 && rest[0] == "list" && rest[1] == "--porcelain" {
 				return "git worktree list", true
 			}
 			return "", false
 		case "branch":
 			for _, r := range rest {
-				if r != "--show-current" && r != "-a" && r != "-l" && r != "--list" && r != "-v" && r != "-vv" {
+				switch r {
+				case "--show-current", "-a", "-l", "--list", "-v", "-vv", "-r", "--remotes":
+				default:
 					return "", false
 				}
 			}
@@ -892,39 +1421,113 @@ func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
 			return "", false
 		}
 		sub := args[0]
+		rest := args[1:]
 		switch sub {
-		case "test", "vet", "build", "list", "version", "env", "doc", "fmt":
-			for _, a := range args[1:] {
-				if a == "-exec" || strings.HasPrefix(a, "-exec=") {
+		case "version":
+			if len(rest) != 0 {
+				return "", false
+			}
+			return "go version", true
+
+		case "env":
+			// WD-B3: allow ONLY `-json` and bare uppercase variable names;
+			// reject `-w`, `-u`, and `KEY=VAL`.
+			for _, a := range rest {
+				if a == "-json" {
+					continue
+				}
+				if !envVarNameRe.MatchString(a) {
+					return "", false
+				}
+			}
+			return "go env", true
+
+		case "doc":
+			for _, a := range rest {
+				switch a {
+				case "-all", "-cmd", "-short", "-src", "-u":
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					return "", false
+				}
+				if strings.HasPrefix(a, "/") || strings.HasPrefix(a, "~") || strings.HasPrefix(a, ".") {
+					if !isPathInsideProject(projRoot, baseDir, a) {
+						return "", false
+					}
+				}
+			}
+			return "go doc", true
+
+		case "test", "vet", "list":
+			for i := 0; i < len(rest); i++ {
+				a := rest[i]
+				switch a {
+				case "-v", "-race", "-short", "-failfast", "-vet=off", "-json", "-e", "-deps", "-test":
+					continue
+				case "-run", "-bench", "-skip", "-count", "-timeout", "-parallel", "-tags", "-f", "-m":
+					if i+1 >= len(rest) {
+						return "", false
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "-run=") || strings.HasPrefix(a, "-bench=") ||
+					strings.HasPrefix(a, "-skip=") || strings.HasPrefix(a, "-count=") ||
+					strings.HasPrefix(a, "-timeout=") || strings.HasPrefix(a, "-parallel=") ||
+					strings.HasPrefix(a, "-tags=") || strings.HasPrefix(a, "-f=") {
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					return "", false
+				}
+				pkg := strings.TrimSuffix(a, "/...")
+				if pkg == "" || pkg == "..." {
+					pkg = "."
+				}
+				if !isPathInsideProject(projRoot, baseDir, pkg) {
 					return "", false
 				}
 			}
 			return "go " + sub, true
+
 		default:
 			return "", false
 		}
 
 	case "node":
-		for _, a := range args {
-			if a == "-e" || a == "--eval" || a == "-p" || a == "--print" {
+		if len(args) == 0 || args[0] != "--test" {
+			return "", false
+		}
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if a == "--test-only" || a == "--test-reporter=spec" || a == "--test-reporter=tap" || a == "--test-reporter=dot" ||
+				strings.HasPrefix(a, "--test-name-pattern=") {
+				continue
+			}
+			if a == "--test-name-pattern" {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
+			if !isGlobOrPathInsideProject(projRoot, baseDir, a) {
 				return "", false
 			}
 		}
-		if len(args) > 0 && args[0] == "--test" {
-			return "node --test", true
-		}
-		return "", false
+		return "node --test", true
 
 	case "npm", "pnpm", "yarn", "bun":
-		if len(args) == 0 {
-			return "", false
-		}
-		if args[0] == "test" {
+		if len(args) == 1 && args[0] == "test" {
 			return bin + " test", true
 		}
-		if args[0] == "run" && len(args) >= 2 {
+		if len(args) == 2 && args[0] == "run" {
 			switch args[1] {
-			case "test", "lint", "typecheck", "check", "build":
+			case "test", "lint", "typecheck", "check":
 				return bin + " run " + args[1], true
 			}
 		}
@@ -934,11 +1537,25 @@ func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
 		if len(args) == 0 {
 			return "", false
 		}
-		switch args[0] {
-		case "test", "check", "clippy":
-			return "cargo " + args[0], true
+		sub := args[0]
+		if sub != "test" && sub != "check" && sub != "clippy" {
+			return "", false
 		}
-		return "", false
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch a {
+			case "--lib", "--bins", "--tests", "--all-targets", "--workspace", "-q", "--quiet", "-v", "--", "--nocapture":
+				continue
+			case "-p", "--package", "--test", "--bin":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return "", false
+				}
+				i++
+				continue
+			}
+			return "", false
+		}
+		return "cargo " + sub, true
 
 	case "make":
 		if len(args) == 0 {
@@ -947,18 +1564,29 @@ func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
 		targets := []string{}
 		for i := 0; i < len(args); i++ {
 			a := args[i]
+			if strings.Contains(a, "=") {
+				return "", false
+			}
 			if a == "-C" {
 				if i+1 >= len(args) {
 					return "", false
 				}
+				subDir, okSub := resolveSubdirInsideProject(projRoot, baseDir, args[i+1])
+				if !okSub {
+					return "", false
+				}
+				baseDir = subDir
 				i++
 				continue
 			}
-			if strings.HasPrefix(a, "-") {
+			if a == "-n" || a == "--dry-run" || a == "-s" || a == "-q" {
 				continue
 			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
 			switch a {
-			case "test", "check", "compile", "checkdoc", "lint", "vet":
+			case "test", "check", "checkdoc", "lint", "vet":
 				targets = append(targets, a)
 			default:
 				return "", false
@@ -970,63 +1598,399 @@ func deriveSafeCommandPattern(bin string, args []string) (string, bool) {
 		return "make " + targets[0], true
 
 	case "tsc":
-		for _, a := range args {
-			if a == "--noEmit" {
-				return "tsc --noEmit", true
+		hasNoEmit := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch a {
+			case "--noEmit":
+				hasNoEmit = true
+			case "--pretty", "--strict", "--skipLibCheck":
+			case "-p", "--project":
+				if i+1 >= len(args) || !isPathInsideProject(projRoot, baseDir, args[i+1]) {
+					return "", false
+				}
+				i++
+			default:
+				if strings.HasPrefix(a, "-") || !isPathInsideProject(projRoot, baseDir, a) {
+					return "", false
+				}
 			}
 		}
-		return "", false
+		if !hasNoEmit {
+			return "", false
+		}
+		return "tsc --noEmit", true
 
 	case "pytest":
-		for _, a := range args {
-			if strings.HasPrefix(a, "--pastebin") {
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch a {
+			case "-q", "-v", "-vv", "-x", "-s":
+				continue
+			case "-k", "-m":
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-k=") || strings.HasPrefix(a, "--maxfail=") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
+			target := a
+			if idx := strings.Index(target, "::"); idx >= 0 {
+				target = target[:idx]
+			}
+			if target != "" && !isGlobOrPathInsideProject(projRoot, baseDir, target) {
 				return "", false
 			}
 		}
 		return "pytest", true
 
 	case "ruff":
-		if len(args) > 0 && (args[0] == "check" || args[0] == "format") {
-			if args[0] == "format" {
-				hasCheck := false
-				for _, a := range args[1:] {
-					if a == "--check" {
-						hasCheck = true
-					}
-				}
-				if !hasCheck {
-					return "", false
-				}
-			}
-			return "ruff " + args[0], true
+		if len(args) == 0 {
+			return "", false
 		}
-		return "", false
-
-	case "mypy", "eslint", "shellcheck":
-		return bin, true
-
-	case "sed":
-		for _, a := range args {
-			if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+		sub := args[0]
+		if sub != "check" && sub != "format" {
+			return "", false
+		}
+		hasCheck := sub == "check"
+		for _, a := range args[1:] {
+			if sub == "format" && a == "--check" {
+				hasCheck = true
+				continue
+			}
+			if a == "-q" || a == "-v" || a == "--preview" ||
+				strings.HasPrefix(a, "--select=") || strings.HasPrefix(a, "--ignore=") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isGlobOrPathInsideProject(projRoot, baseDir, a) {
 				return "", false
 			}
 		}
-		return "sed", true
+		if !hasCheck {
+			return "", false
+		}
+		return "ruff " + sub, true
+
+	case "mypy", "eslint", "shellcheck":
+		for _, a := range args {
+			if a == "-q" || a == "-v" || a == "--strict" || a == "--no-error-summary" ||
+				strings.HasPrefix(a, "--max-warnings=") || a == "-x" || strings.HasPrefix(a, "-s=") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isGlobOrPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return bin, true
 
 	case "find":
-		for _, a := range args {
-			low := strings.ToLower(a)
-			if low == "-exec" || low == "-execdir" || low == "-ok" || low == "-okdir" ||
-				low == "-delete" || strings.HasPrefix(low, "-fprint") || strings.HasPrefix(low, "-fls") {
+		i := 0
+		for i < len(args) && !strings.HasPrefix(args[i], "-") {
+			if args[i] == "!" || !isPathInsideProject(projRoot, baseDir, args[i]) {
+				return "", false
+			}
+			i++
+		}
+		for ; i < len(args); i++ {
+			a := args[i]
+			switch a {
+			case "-print", "-print0", "-empty", "-not", "-and", "-or", "-a", "-o":
+				continue
+			case "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-size", "-mtime":
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			default:
 				return "", false
 			}
 		}
 		return "find", true
 
-	case "ls", "pwd", "whoami", "uname", "date", "wc", "head", "tail", "cat",
-		"stat", "file", "which", "echo", "printf", "rg", "grep", "du", "df",
-		"ps", "jq", "diff", "sort", "uniq", "cut", "tr", "basename", "dirname",
-		"realpath", "shasum", "sha256sum", "md5":
+	case "sort":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if hasOnlyShortFlags(a, "rnufhVcsb") {
+				continue
+			}
+			if a == "-k" || a == "-t" {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-k") && len(a) > 2 {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return "sort", true
+
+	case "uniq":
+		files := 0
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if hasOnlyShortFlags(a, "cdui") {
+				continue
+			}
+			if a == "-f" || a == "-s" || a == "-w" {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
+			files++
+			if files > 1 || !isPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return "uniq", true
+
+	case "rg", "grep":
+		usedExplicitPattern := false
+		filesMode := false
+		pos := 0
+		afterDD := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				if hasOnlyShortFlags(a, "niwFlcvHhrREPSIq") {
+					continue
+				}
+				switch a {
+				case "--hidden", "--no-heading", "--line-number", "--smart-case", "--fixed-strings", "--files-with-matches", "--count":
+					continue
+				case "--files":
+					filesMode = true
+					continue
+				case "-e", "--regexp":
+					if i+1 >= len(args) {
+						return "", false
+					}
+					usedExplicitPattern = true
+					i++
+					continue
+				case "-A", "-B", "-C", "-m", "-g", "--glob", "-t", "--type", "--max-count":
+					if i+1 >= len(args) {
+						return "", false
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "--glob=") || strings.HasPrefix(a, "--type=") || strings.HasPrefix(a, "--max-count=") {
+					continue
+				}
+				return "", false
+			}
+			pos++
+			if pos == 1 && !usedExplicitPattern && !filesMode {
+				continue // search pattern
+			}
+			if !isGlobOrPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return bin, true
+
+	case "jq":
+		pos := 0
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if hasOnlyShortFlags(a, "rceSMnjs") {
+				continue
+			}
+			if a == "--arg" || a == "--argjson" {
+				if i+2 >= len(args) {
+					return "", false
+				}
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
+			pos++
+			if pos == 1 {
+				continue // jq filter expression
+			}
+			if !isPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return "jq", true
+
+	case "head", "tail":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "-q" || a == "-v" {
+				continue
+			}
+			if a == "-n" || a == "-c" {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if (strings.HasPrefix(a, "-n") || strings.HasPrefix(a, "-c")) && len(a) > 2 {
+				continue
+			}
+			if len(a) > 1 && a[0] == '-' && a[1] >= '0' && a[1] <= '9' {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isGlobOrPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return bin, true
+
+	case "ls", "wc", "cat", "stat", "file", "du", "diff", "realpath", "basename", "dirname", "shasum", "sha256sum", "md5":
+		allowedShort := map[string]string{
+			"ls":        "lahtrS1FdG",
+			"wc":        "lwcLm",
+			"cat":       "nbstveET",
+			"stat":      "fLt",
+			"file":      "bIikLNhnv",
+			"du":        "shckmxd",
+			"diff":      "uNrqBwbi",
+			"realpath":  "eqs",
+			"basename":  "a",
+			"dirname":   "",
+			"shasum":    "a",
+			"sha256sum": "bct",
+			"md5":       "qr",
+		}[bin]
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if (bin == "shasum" && a == "-a") || (bin == "du" && a == "-d") || (bin == "stat" && a == "-f") {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if allowedShort != "" && hasOnlyShortFlags(a, allowedShort) {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isGlobOrPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return bin, true
+
+	case "cut":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "-s" {
+				continue
+			}
+			if a == "-d" || a == "-f" || a == "-c" {
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+				continue
+			}
+			if (strings.HasPrefix(a, "-d") || strings.HasPrefix(a, "-f") || strings.HasPrefix(a, "-c")) && len(a) > 2 {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return "cut", true
+
+	case "tr":
+		pos := 0
+		for _, a := range args {
+			if hasOnlyShortFlags(a, "dscC") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return "", false
+			}
+			pos++
+		}
+		if pos < 1 || pos > 2 {
+			return "", false
+		}
+		return "tr", true
+
+	case "pwd":
+		for _, a := range args {
+			if a != "-L" && a != "-P" {
+				return "", false
+			}
+		}
+		return "pwd", true
+
+	case "whoami":
+		if len(args) != 0 {
+			return "", false
+		}
+		return "whoami", true
+
+	case "uname":
+		for _, a := range args {
+			if !hasOnlyShortFlags(a, "amnprsv") {
+				return "", false
+			}
+		}
+		return "uname", true
+
+	case "date":
+		for _, a := range args {
+			if a == "-u" || strings.HasPrefix(a, "+") {
+				continue
+			}
+			return "", false
+		}
+		return "date", true
+
+	case "df":
+		for _, a := range args {
+			if hasOnlyShortFlags(a, "hPkTi") {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || !isPathInsideProject(projRoot, baseDir, a) {
+				return "", false
+			}
+		}
+		return "df", true
+
+	case "which":
+		if len(args) == 0 {
+			return "", false
+		}
+		for _, a := range args {
+			if a == "-a" {
+				continue
+			}
+			if strings.HasPrefix(a, "-") || strings.ContainsAny(a, "/\\") {
+				return "", false
+			}
+		}
+		return "which", true
+
+	case "echo", "printf":
 		return bin, true
 	}
 

@@ -36,20 +36,40 @@ export function eventTouchesTarget(eventAgent, targetId, members) {
 /** @param {string} contactId */
 export function markSeen(contactId) {
   state.lastSeen[contactId] = state.lastEventId;
+  const members = projectChannelMemberSet(contactId);
+  if (members) {
+    for (const mid of members) {
+      state.lastSeen[mid] = Math.max(state.lastSeen[mid] || 0, state.lastEventId);
+    }
+  }
   try { localStorage.setItem('lastSeen', JSON.stringify(state.lastSeen)); } catch (_) { /* in-memory cursor still works */ }
 }
 
 // Unread = agent replies/mentions newer than the stored cursor. Outbound and
-// self events never count. This reads the SAME lastSeen cursor the old boolean
-// used (a per-contact event id), so existing devices need no migration — the
-// old hasUnread was just this count > 0.
+// self events never count. For a #project channel, an event already read in the
+// member's 1:1 DM (or read inside #project) counts as read in both places so
+// phantom unread badges never linger across views (N-B1).
 /** @param {string} contactId @returns {number} */
 export function unreadCount(contactId) {
   const seen = state.lastSeen[contactId] || 0;
   const members = projectChannelMemberSet(contactId);
   let n = 0;
   for (const e of state.events) {
-    if (eventTouchesTarget(e.agent, contactId, members) && e.id > seen &&
+    const cursor = members ? Math.max(seen, state.lastSeen[e.agent] || 0) : seen;
+    if (eventTouchesTarget(e.agent, contactId, members) && e.id > cursor &&
+        (e.type === 'reply' || e.type === 'mention' || e.type === 'peer')) n++;
+  }
+  return n;
+}
+
+// Direct room-addressed unreads (events whose e.agent === roomId, excluding
+// member 1:1 events already counted on contacts in updateUnreadTotals).
+/** @param {string} roomId @returns {number} */
+export function directRoomUnreadCount(roomId) {
+  const seen = state.lastSeen[roomId] || 0;
+  let n = 0;
+  for (const e of state.events) {
+    if (e.agent === roomId && e.id > seen &&
         (e.type === 'reply' || e.type === 'mention' || e.type === 'peer')) n++;
   }
   return n;

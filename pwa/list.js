@@ -19,7 +19,7 @@
 
 import { $, state, isRoomId, navigateToThread, routeHold, contactNeedsAttention } from './app.js';
 import {
-  newestMessage, lastActivityMs, myLastSentMs, lastMessageMs, unreadCount,
+  newestMessage, lastActivityMs, myLastSentMs, lastMessageMs, unreadCount, directRoomUnreadCount,
 } from './messagemath.js';
 import { plainPreview, listTime } from './textformat.js';
 import { renderMyStatus } from './settings.js';
@@ -41,15 +41,24 @@ function listSort(a, b) {
 // the scenery can breathe. Off (the default) returns every row unchanged.
 const FOCUS_WINDOW_MS = 20 * 60 * 1000;
 const FOCUS_FLOOR = 2;
+function rowIsAlerting(row) {
+  if (row && row.room && row.kind === 'project' && Array.isArray(row.members)) {
+    return row.members.some((mid) => {
+      const mc = state.contacts.find((c) => c.id === mid);
+      return !!(mc && (mc.hold_reason || contactNeedsAttention(mc)));
+    });
+  }
+  return !!(row && (row.hold_reason || contactNeedsAttention(row)));
+}
+
 function applyFocus(rows) {
   if (!state.focus) return rows;
   const cut = Date.now() - FOCUS_WINDOW_MS;
   // An ALERTING row is exempt from the quiet-list filter (2026-07-08 review,
-  // C9): a held/stale route or an open permission prompt must never be hidden
-  // by Focus — a held route stops producing messages by definition, so recency
-  // is exactly the wrong test for it.
+  // C9): a held/stale route or an open permission prompt (including inside a
+  // #project channel) must never be hidden by Focus.
   const shown = rows.filter((c) =>
-    c.hold_reason || contactNeedsAttention(c) || lastMessageMs(c.id) >= cut);
+    rowIsAlerting(c) || lastMessageMs(c.id) >= cut);
   if (shown.length < FOCUS_FLOOR) {
     const byMine = rows.slice().sort((a, b) => myLastSentMs(b.id) - myLastSentMs(a.id));
     for (const c of byMine) {
@@ -115,8 +124,11 @@ export function updateUnreadTotals() {
     if (contactNeedsAttention(c)) anyAttn = true;
   }
   for (const r of state.rooms) {
-    if (r.kind === 'project') continue;   // member unreads already counted on contacts
-    total += unreadCount(r.id);           // #crew unreads count too
+    if (r.kind === 'project') {
+      total += directRoomUnreadCount(r.id); // member unreads counted above; add only direct room posts
+      continue;
+    }
+    total += unreadCount(r.id);             // #crew unreads count too
   }
   document.title = total > 0 ? '(' + total + ') bridge' : 'bridge';
   const tabBadge = $('tab-chats-badge');

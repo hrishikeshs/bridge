@@ -363,6 +363,7 @@ async function runInit() {
   offlineRetryTimer = null;
   showApp();
   await loadHistory();
+  maybeHydrateAutoApproveRevokedState();
   // With the roster and history loaded, land on the view named by the URL:
   // the list, or — cold-open from a notification tap (/?contact=<id> or
   // #/c/<id>) — straight into that contact's thread. restoreView validates
@@ -649,6 +650,7 @@ function connectEvents() {
     refreshStatus();         // roster may have changed while we were away
     if (state.view === 'magnus') void refreshMagnus();
     void rehydratePendingIntents();
+    maybeHydrateAutoApproveRevokedState();
     flushOutbox();           // drain anything queued during the outage
   };
   // Drive reconnection ourselves (capped backoff) rather than leaning on the
@@ -1036,6 +1038,7 @@ function previewCachedRoute() {
 window.addEventListener('popstate', routeFromLocation);
 
 function closeTransientSurfaces() {
+  actionReturnThreadRootId = null;
   closeActionSheet();
   closeForwardSheet();
   closeTermSheet();
@@ -1302,8 +1305,10 @@ function renderFeed() {
   // New events arriving while the thread is open and visible clear its unread.
   if (!document.hidden) { markSeen(state.selected); updateUnreadTotals(); }
   const g = state.guidance;
-  /** @type {HTMLInputElement} */ ($('msg-input')).placeholder = (g && g.agent === state.selected && g.until > Date.now())
-    ? 'Tell ' + (threadName(state.selected) || 'the agent') + ' what to do differently…'
+  const guidanceActive = !!(g && g.until > Date.now() && eventTouchesTarget(g.agent, state.selected, members));
+  const guidanceWho = g ? (g.name || contactName(g.agent) || threadName(state.selected) || 'the agent') : '';
+  /** @type {HTMLInputElement} */ ($('msg-input')).placeholder = guidanceActive
+    ? 'Tell ' + guidanceWho + ' what to do differently…'
     : 'Message ' + (threadName(state.selected) || 'contact') + '…';
   /** @type {HTMLButtonElement} */ ($('send-btn')).disabled = false;
   // Photos are a 1:1 feature in v1 — the room upload path has no fan-out, so a
@@ -1628,7 +1633,8 @@ function attentionCard(event, resolution) {
     el.appendChild(who((event.name || '?') + ' needs your attention'));
     el.appendChild(promptExcerpt(event.text));
     el.appendChild(approveKeys(event));
-    const learnLabel = previewSafePromptPattern(event.text);
+    const contact = state.contacts.find((c) => c.id === event.agent);
+    const learnLabel = previewSafePromptPattern(event.text, contact);
     const opts = promptOptions(event.text);
     const hasYes1 = opts.some((o) => o.key === '1' && !o.deny && /^1\.\s*yes\b/i.test(o.label));
     if (learnLabel && hasYes1) {
@@ -1681,11 +1687,13 @@ function renderAutoApprovedChip(event) {
     btn.onclick = async () => {
       btn.disabled = true;
       const res = await api('/api/auto-approve', { action: 'revoke_rule', rule_id: ruleId });
-      if (res && res.ok) {
+      if (res && (res.ok || res.status === 404)) {
         if (!state.revokedRuleIds) state.revokedRuleIds = new Set();
         state.revokedRuleIds.add(ruleId);
         renderFeed();
-        flashToast('Revoked auto-approve for “' + (event.rule_pattern || 'rule') + '”');
+        flashToast(res.status === 404
+          ? 'Rule already removed'
+          : 'Revoked auto-approve for “' + (event.rule_pattern || 'rule') + '”');
       } else {
         btn.disabled = false;
         flashToast('Couldn’t revoke rule');
@@ -1696,13 +1704,64 @@ function renderAutoApprovedChip(event) {
   return row;
 }
 
+function maybeHydrateAutoApproveRevokedState() {
+  if (!state.events.some((e) => e.type === 'auto-approved' && e.rule_id)) return;
+  void (async () => {
+    const res = await boundedJSON('/api/auto-approve');
+    if (!res || !res.response || !res.response.ok || !res.data) return;
+    const rules = Array.isArray(res.data.rules) ? res.data.rules : [];
+    const activeIds = new Set();
+    if (!state.revokedRuleIds) state.revokedRuleIds = new Set();
+    for (const r of rules) {
+      if (r && r.enabled) {
+        activeIds.add(r.id);
+        state.revokedRuleIds.delete(r.id);
+      } else if (r && r.id) {
+        state.revokedRuleIds.add(r.id);
+      }
+    }
+    let changed = false;
+    for (const e of state.events) {
+      if (e.type === 'auto-approved' && e.rule_id && !activeIds.has(e.rule_id) && !state.revokedRuleIds.has(e.rule_id)) {
+        state.revokedRuleIds.add(e.rule_id);
+        changed = true;
+      }
+    }
+    if (changed && state.view === 'thread') renderFeed();
+  })();
+}
+
 /* Client-side preview of the daemon's safe-command/tool classifier so a live
    attention card can offer a 1-tap "⚡ Approve & always allow <pattern>" button
    only for prompts the daemon is willing to graduate. The daemon re-validates
    authoritatively on POST /api/approve { learn: true }. */
-/** @param {string} [snapshot] @returns {string | null} */
-function previewSafePromptPattern(snapshot) {
+/** @param {string} [dir] @returns {string | null} */
+function normalizePreviewProjectDir(dir) {
+  const d = (dir || '').trim().replace(/\/+$/, '');
+  if (!d || d === '/' || d === '~') return null;
+  return d;
+}
+
+/** @param {string | null} projDir @param {string} raw @returns {boolean} */
+function isPreviewPathInsideProject(projDir, raw) {
+  const t = (raw || '').trim();
+  if (!t || !projDir || t.includes('://') || hasSensitiveTokenPreview(t)) return false;
+  const parts = t.replace(/\\/g, '/').split('/');
+  if (parts.includes('..')) return false;
+  if (t.startsWith('/') || t.startsWith('~')) {
+    return t === projDir || t.startsWith(projDir + '/');
+  }
+  return true;
+}
+
+/** @param {string} [snapshot] @param {Contact} [contact] @returns {string | null} */
+function previewSafePromptPattern(snapshot, contact) {
   if (!snapshot) return null;
+  const projDir = contact && contact.directory
+    ? normalizePreviewProjectDir(contact.directory)
+    : '/project';
+  if (!projDir) return null;
+
   const raw = snapshot.replace(/\r\n/g, '\n').split('\n');
   let end = raw.length;
   while (end > 0 && raw[end - 1].trim() === '') end--;
@@ -1727,6 +1786,25 @@ function previewSafePromptPattern(snapshot) {
   }
   if (opt1Idx <= 0 || !/^yes\b/i.test(opt1Body)) return null;
 
+  // Semantic protocol-v2 formatted card ("Command: ..." / "Directory: ...")
+  let semCmd = '';
+  let semCwd = '';
+  let hasSemChrome = false;
+  const semHeaderNonEmpty = [];
+  for (let i = 0; i < opt1Idx; i++) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.startsWith('Command: ')) { semCmd = t.slice('Command: '.length).trim(); hasSemChrome = true; continue; }
+    if (t.startsWith('Directory: ')) { semCwd = t.slice('Directory: '.length).trim(); hasSemChrome = true; continue; }
+    semHeaderNonEmpty.push(t);
+  }
+  if (hasSemChrome) {
+    if (!semCmd && semHeaderNonEmpty.length === 1) semCmd = semHeaderNonEmpty[0];
+    if (!semCmd) return null;
+    if (semCwd && !isPreviewPathInsideProject(projDir, semCwd)) return null;
+    return classifySafeCommandPreview(semCmd, projDir);
+  }
+
   let endIdx = opt1Idx;
   while (endIdx > 0) {
     const t = lines[endIdx - 1].trim();
@@ -1743,7 +1821,7 @@ function previewSafePromptPattern(snapshot) {
   for (let i = endIdx - 1; i >= 0; i--) {
     if (lines[i].toLowerCase().includes('requesting permission for:')) {
       const full = lines.slice(i + 1, endIdx).map((s) => s.trim()).filter(Boolean).join(' ');
-      return classifySafeCommandPreview(full);
+      return classifySafeCommandPreview(full, projDir);
     }
   }
   for (let i = endIdx - 1; i >= 0; i--) {
@@ -1754,7 +1832,7 @@ function previewSafePromptPattern(snapshot) {
         const cont = lines[j].trim();
         if (cont) parts.push(cont);
       }
-      return classifySafeCommandPreview(parts.join(' '));
+      return classifySafeCommandPreview(parts.join(' '), projDir);
     }
   }
   for (let i = endIdx - 1; i >= 0; i--) {
@@ -1770,8 +1848,16 @@ function previewSafePromptPattern(snapshot) {
     const joined = parts.join(' ').trim();
     if (!joined.endsWith(')')) return null;
     const inner = joined.slice(0, -1).trim();
-    if (toolName === 'Bash') return classifySafeCommandPreview(inner);
-    if (['Read', 'Grep', 'Glob', 'LS', 'View'].includes(toolName) && !hasSensitiveTokenPreview(inner)) {
+    if (toolName === 'Bash') return classifySafeCommandPreview(inner, projDir);
+    if (['Read', 'Grep', 'Glob', 'LS', 'View'].includes(toolName)) {
+      if (!inner || hasSensitiveTokenPreview(inner)) return null;
+      const cleanedVal = inner.replace(/^['"]|['"]$/g, '');
+      if (['Read', 'LS', 'View'].includes(toolName) && !isPreviewPathInsideProject(projDir, cleanedVal)) {
+        return null;
+      }
+      if ((cleanedVal.startsWith('/') || cleanedVal.startsWith('~')) && !isPreviewPathInsideProject(projDir, cleanedVal)) {
+        return null;
+      }
       return toolName + ' tool';
     }
     return null;
@@ -1784,7 +1870,7 @@ function previewSafePromptPattern(snapshot) {
         const cont = lines[j].trim();
         if (cont) parts.push(cont);
       }
-      return classifySafeCommandPreview(parts.join(' '));
+      return classifySafeCommandPreview(parts.join(' '), projDir);
     }
   }
   return null;
@@ -1794,6 +1880,7 @@ function previewSafePromptPattern(snapshot) {
 function hasSensitiveTokenPreview(s) {
   if (!s) return false;
   const low = s.toLowerCase();
+  if (low.includes('.git/hooks') || low.includes('.git/config')) return true;
   const segs = low.split(/[\/\\:=,]+/);
   for (const seg of segs) {
     if (seg === '..' || seg === '.env' || seg.startsWith('.env.') ||
@@ -1804,8 +1891,17 @@ function hasSensitiveTokenPreview(s) {
   return /\/etc\/passwd|\/etc\/shadow|credential|private_key|api_key|apikey|secret|password/.test(low);
 }
 
-/** @param {string} raw @returns {string | null} */
-function classifySafeCommandPreview(raw) {
+/** @param {string} arg @param {string} chars @returns {boolean} */
+function previewOnlyShortFlags(arg, chars) {
+  if (!arg || arg.length < 2 || arg[0] !== '-' || arg[1] === '-') return false;
+  for (let i = 1; i < arg.length; i++) {
+    if (!chars.includes(arg[i])) return false;
+  }
+  return true;
+}
+
+/** @param {string} raw @param {string} projDir @returns {string | null} */
+function classifySafeCommandPreview(raw, projDir) {
   const cmd = (raw || '').trim();
   if (!cmd || cmd.length > 300) return null;
   const tokens = [];
@@ -1839,88 +1935,293 @@ function classifySafeCommandPreview(raw) {
   if (hasChars) tokens.push(cur);
   if (!tokens.length) return null;
 
-  const blockedEnv = new Set([
-    'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
-    'PATH', 'HOME', 'BASH_ENV', 'ENV', 'ZDOTDIR', 'GIT_SSH_COMMAND', 'GIT_ASKPASS',
-    'SSH_AUTH_SOCK', 'NODE_OPTIONS', 'PYTHONPATH', 'PYTHONSTARTUP', 'RUBYOPT', 'PERL5OPT',
-  ]);
-  let idx = 0;
-  while (idx < tokens.length) {
-    const em = tokens[idx].match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
-    if (!em) break;
-    if (blockedEnv.has(em[1]) || hasSensitiveTokenPreview(em[2])) return null;
-    idx++;
-  }
-  if (idx >= tokens.length) return null;
-  const binTok = tokens[idx];
-  if (binTok.startsWith('.') || binTok.includes('..')) return null;
-  const bin = binTok.split('/').pop() || '';
-  const args = tokens.slice(idx + 1);
+  // Bare trusted executable name only — reject all leading VAR=val env assignments
+  // and any path separators ('/' or '\') or relative dot prefixes (WD-B1).
+  const bin = tokens[0];
+  if (!bin || bin.includes('=') || bin.includes('/') || bin.includes('\\') || bin.startsWith('.')) return null;
+  const args = tokens.slice(1);
   for (const a of args) {
     if (hasSensitiveTokenPreview(a)) return null;
-    const la = a.toLowerCase();
-    if (['-c', '--eval', '-exec', '-execdir', '-ok', '-delete'].includes(la)) return null;
   }
 
   if (bin === 'git') {
     let si = 0;
     while (si < args.length) {
-      if (args[si] === '-C') { if (si + 1 >= args.length || hasSensitiveTokenPreview(args[si + 1])) return null; si += 2; continue; }
-      if (args[si] === '--no-pager' || args[si] === '-p') { si++; continue; }
+      if (args[si] === '-C') {
+        if (si + 1 >= args.length || !isPreviewPathInsideProject(projDir, args[si + 1])) return null;
+        si += 2;
+        continue;
+      }
+      if (args[si] === '--no-pager') { si++; continue; }
+      if (args[si].startsWith('-')) return null;
       break;
     }
     const sub = args[si];
+    const rest = args.slice(si + 1);
     if (!sub) return null;
     if (['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'grep', 'describe', 'shortlog'].includes(sub)) {
+      for (const r of rest) {
+        if (r === '--') continue;
+        if (r.startsWith(':(')) return null;
+        const lr = r.toLowerCase();
+        if (lr.startsWith('-o') || lr === '--output' || lr.startsWith('--output=') ||
+            lr === '--ext-diff' || lr === '--textconv' || lr === '--no-index' ||
+            lr.startsWith('--git-dir') || lr.startsWith('--work-tree') || lr.startsWith('--exec')) return null;
+        if ((r.startsWith('/') || r.startsWith('~') || r.startsWith('.')) && !isPreviewPathInsideProject(projDir, r)) return null;
+      }
       return 'git ' + sub;
     }
-    if (sub === 'worktree' && args[si + 1] === 'list') return 'git worktree list';
-    if (sub === 'branch' && args.slice(si + 1).every((r) => ['--show-current', '-a', '-l', '--list', '-v', '-vv'].includes(r))) {
+    if (sub === 'worktree' && (rest.length === 1 || (rest.length === 2 && rest[1] === '--porcelain')) && rest[0] === 'list') {
+      return 'git worktree list';
+    }
+    if (sub === 'branch' && rest.every((r) => ['--show-current', '-a', '-l', '--list', '-v', '-vv', '-r', '--remotes'].includes(r))) {
       return 'git branch';
     }
     return null;
   }
   if (bin === 'go') {
     const sub = args[0];
-    if (['test', 'vet', 'build', 'list', 'version', 'env', 'doc', 'fmt'].includes(sub) &&
-        !args.slice(1).some((a) => a === '-exec' || a.startsWith('-exec='))) {
+    const rest = args.slice(1);
+    if (sub === 'version' && rest.length === 0) return 'go version';
+    if (sub === 'env') {
+      if (rest.every((a) => a === '-json' || /^[A-Z][A-Z0-9_]*$/.test(a))) return 'go env';
+      return null;
+    }
+    if (sub === 'doc') {
+      if (rest.every((a) => ['-all', '-cmd', '-short', '-src', '-u'].includes(a) ||
+          (!a.startsWith('-') && (!(a.startsWith('/') || a.startsWith('~')) || isPreviewPathInsideProject(projDir, a))))) {
+        return 'go doc';
+      }
+      return null;
+    }
+    if (['test', 'vet', 'list'].includes(sub)) {
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (['-v', '-race', '-short', '-failfast', '-vet=off', '-json', '-e', '-deps', '-test'].includes(a)) continue;
+        if (['-run', '-bench', '-skip', '-count', '-timeout', '-parallel', '-tags', '-f', '-m'].includes(a)) {
+          if (i + 1 >= rest.length) return null;
+          i++;
+          continue;
+        }
+        if (/^-(run|bench|skip|count|timeout|parallel|tags|f)=/.test(a)) continue;
+        if (a.startsWith('-')) return null;
+        const pkg = a.replace(/\/\.\.\.$/, '') || '.';
+        if (!isPreviewPathInsideProject(projDir, pkg === '...' ? '.' : pkg)) return null;
+      }
       return 'go ' + sub;
     }
     return null;
   }
   if (bin === 'node') {
-    if (args[0] === '--test' && !args.some((a) => ['-e', '--eval', '-p', '--print'].includes(a))) return 'node --test';
-    return null;
+    if (args[0] !== '--test') return null;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--test-only' || /^--test-reporter=(spec|tap|dot)$/.test(a) || a.startsWith('--test-name-pattern=')) continue;
+      if (a === '--test-name-pattern') { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return 'node --test';
   }
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(bin)) {
-    if (args[0] === 'test') return bin + ' test';
-    if (args[0] === 'run' && ['test', 'lint', 'typecheck', 'check', 'build'].includes(args[1])) {
+    if (args.length === 1 && args[0] === 'test') return bin + ' test';
+    if (args.length === 2 && args[0] === 'run' && ['test', 'lint', 'typecheck', 'check'].includes(args[1])) {
       return bin + ' run ' + args[1];
     }
     return null;
   }
-  if (bin === 'cargo' && ['test', 'check', 'clippy'].includes(args[0])) return 'cargo ' + args[0];
+  if (bin === 'cargo' && ['test', 'check', 'clippy'].includes(args[0])) {
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (['--lib', '--bins', '--tests', '--all-targets', '--workspace', '-q', '--quiet', '-v', '--', '--nocapture'].includes(a)) continue;
+      if (['-p', '--package', '--test', '--bin'].includes(a)) { if (i + 1 >= args.length || args[i + 1].startsWith('-')) return null; i++; continue; }
+      return null;
+    }
+    return 'cargo ' + args[0];
+  }
   if (bin === 'make') {
     const targets = [];
     for (let i = 0; i < args.length; i++) {
-      if (args[i] === '-C') { if (i + 1 >= args.length) return null; i++; continue; }
-      if (args[i].startsWith('-')) continue;
-      if (!['test', 'check', 'compile', 'checkdoc', 'lint', 'vet'].includes(args[i])) return null;
+      if (args[i].includes('=')) return null;
+      if (args[i] === '-C') {
+        if (i + 1 >= args.length || !isPreviewPathInsideProject(projDir, args[i + 1])) return null;
+        i++;
+        continue;
+      }
+      if (['-n', '--dry-run', '-s', '-q'].includes(args[i])) continue;
+      if (args[i].startsWith('-') || !['test', 'check', 'checkdoc', 'lint', 'vet'].includes(args[i])) return null;
       targets.push(args[i]);
     }
     return targets.length ? 'make ' + targets[0] : null;
   }
-  if (bin === 'tsc' && args.includes('--noEmit')) return 'tsc --noEmit';
-  if (bin === 'pytest' && !args.some((a) => a.startsWith('--pastebin'))) return 'pytest';
-  if (bin === 'ruff' && (args[0] === 'check' || (args[0] === 'format' && args.includes('--check')))) return 'ruff ' + args[0];
-  if (['mypy', 'eslint', 'shellcheck'].includes(bin)) return bin;
-  if (bin === 'sed' && !args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='))) return 'sed';
-  if (bin === 'find' && !args.some((a) => ['-exec', '-execdir', '-ok', '-okdir', '-delete'].includes(a.toLowerCase()))) return 'find';
-  if (['ls', 'pwd', 'whoami', 'uname', 'date', 'wc', 'head', 'tail', 'cat', 'stat', 'file',
-       'which', 'echo', 'printf', 'rg', 'grep', 'du', 'df', 'ps', 'jq', 'diff', 'sort',
-       'uniq', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'shasum', 'sha256sum', 'md5'].includes(bin)) {
+  if (bin === 'tsc') {
+    let hasNoEmit = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--noEmit') { hasNoEmit = true; continue; }
+      if (['--pretty', '--strict', '--skipLibCheck'].includes(a)) continue;
+      if (a === '-p' || a === '--project') {
+        if (i + 1 >= args.length || !isPreviewPathInsideProject(projDir, args[i + 1])) return null;
+        i++;
+        continue;
+      }
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return hasNoEmit ? 'tsc --noEmit' : null;
+  }
+  if (bin === 'pytest') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (['-q', '-v', '-vv', '-x', '-s'].includes(a) || a.startsWith('-k=') || a.startsWith('--maxfail=')) continue;
+      if (a === '-k' || a === '-m') { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-')) return null;
+      const t = a.split('::')[0];
+      if (t && !isPreviewPathInsideProject(projDir, t)) return null;
+    }
+    return 'pytest';
+  }
+  if (bin === 'ruff') {
+    const sub = args[0];
+    if (sub !== 'check' && sub !== 'format') return null;
+    let hasCheck = sub === 'check';
+    for (const a of args.slice(1)) {
+      if (sub === 'format' && a === '--check') { hasCheck = true; continue; }
+      if (['-q', '-v', '--preview'].includes(a) || a.startsWith('--select=') || a.startsWith('--ignore=')) continue;
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return hasCheck ? 'ruff ' + sub : null;
+  }
+  if (['mypy', 'eslint', 'shellcheck'].includes(bin)) {
+    for (const a of args) {
+      if (['-q', '-v', '--strict', '--no-error-summary', '-x'].includes(a) || a.startsWith('--max-warnings=') || a.startsWith('-s=')) continue;
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
     return bin;
   }
+  if (bin === 'find') {
+    let i = 0;
+    while (i < args.length && !args[i].startsWith('-')) {
+      if (args[i] === '!' || !isPreviewPathInsideProject(projDir, args[i])) return null;
+      i++;
+    }
+    for (; i < args.length; i++) {
+      const a = args[i];
+      if (['-print', '-print0', '-empty', '-not', '-and', '-or', '-a', '-o'].includes(a)) continue;
+      if (['-name', '-iname', '-path', '-ipath', '-type', '-maxdepth', '-mindepth', '-size', '-mtime'].includes(a)) {
+        if (i + 1 >= args.length) return null;
+        i++;
+        continue;
+      }
+      return null;
+    }
+    return 'find';
+  }
+  if (bin === 'sort') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (previewOnlyShortFlags(a, 'rnufhVcsb') || (a.startsWith('-k') && a.length > 2)) continue;
+      if (a === '-k' || a === '-t') { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return 'sort';
+  }
+  if (bin === 'uniq') {
+    let files = 0;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (previewOnlyShortFlags(a, 'cdui')) continue;
+      if (['-f', '-s', '-w'].includes(a)) { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-')) return null;
+      files++;
+      if (files > 1 || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return 'uniq';
+  }
+  if (bin === 'rg' || bin === 'grep') {
+    let explicitPat = false, filesMode = false, pos = 0, afterDD = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!afterDD && a === '--') { afterDD = true; continue; }
+      if (!afterDD && a.startsWith('-')) {
+        if (previewOnlyShortFlags(a, 'niwFlcvHhrREPSIq')) continue;
+        if (['--hidden', '--no-heading', '--line-number', '--smart-case', '--fixed-strings', '--files-with-matches', '--count'].includes(a)) continue;
+        if (a === '--files') { filesMode = true; continue; }
+        if (a === '-e' || a === '--regexp') { if (i + 1 >= args.length) return null; explicitPat = true; i++; continue; }
+        if (['-A', '-B', '-C', '-m', '-g', '--glob', '-t', '--type', '--max-count'].includes(a)) { if (i + 1 >= args.length) return null; i++; continue; }
+        if (/^--(glob|type|max-count)=/.test(a)) continue;
+        return null;
+      }
+      pos++;
+      if (pos === 1 && !explicitPat && !filesMode) continue;
+      if (!isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return bin;
+  }
+  if (bin === 'jq') {
+    let pos = 0;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (previewOnlyShortFlags(a, 'rceSMnjs')) continue;
+      if (a === '--arg' || a === '--argjson') { if (i + 2 >= args.length) return null; i += 2; continue; }
+      if (a.startsWith('-')) return null;
+      pos++;
+      if (pos === 1) continue;
+      if (!isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return 'jq';
+  }
+  if (bin === 'head' || bin === 'tail') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-q' || a === '-v' || /^-[nc].+/.test(a) || /^-\d+$/.test(a)) continue;
+      if (a === '-n' || a === '-c') { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return bin;
+  }
+  const simpleReadShort = {
+    ls: 'lahtrS1FdG', wc: 'lwcLm', cat: 'nbstveET', stat: 'fLt', file: 'bIikLNhnv',
+    du: 'shckmxd', diff: 'uNrqBwbi', realpath: 'eqs', basename: 'a', dirname: '',
+    shasum: 'a', sha256sum: 'bct', md5: 'qr',
+  };
+  if (Object.prototype.hasOwnProperty.call(simpleReadShort, bin)) {
+    const allowed = simpleReadShort[bin];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if ((bin === 'shasum' && a === '-a') || (bin === 'du' && a === '-d') || (bin === 'stat' && a === '-f')) {
+        if (i + 1 >= args.length) return null;
+        i++;
+        continue;
+      }
+      if (allowed && previewOnlyShortFlags(a, allowed)) continue;
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return bin;
+  }
+  if (bin === 'cut') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-s' || /^-[dfc].+/.test(a)) continue;
+      if (['-d', '-f', '-c'].includes(a)) { if (i + 1 >= args.length) return null; i++; continue; }
+      if (a.startsWith('-') || !isPreviewPathInsideProject(projDir, a)) return null;
+    }
+    return 'cut';
+  }
+  if (bin === 'tr') {
+    let pos = 0;
+    for (const a of args) {
+      if (previewOnlyShortFlags(a, 'dscC')) continue;
+      if (a.startsWith('-')) return null;
+      pos++;
+    }
+    return pos >= 1 && pos <= 2 ? 'tr' : null;
+  }
+  if (bin === 'pwd' && args.every((a) => a === '-L' || a === '-P')) return 'pwd';
+  if (bin === 'whoami' && args.length === 0) return 'whoami';
+  if (bin === 'uname' && args.every((a) => previewOnlyShortFlags(a, 'amnprsv'))) return 'uname';
+  if (bin === 'date' && args.every((a) => a === '-u' || a.startsWith('+'))) return 'date';
+  if (bin === 'df' && args.every((a) => previewOnlyShortFlags(a, 'hPkTi') || (!a.startsWith('-') && isPreviewPathInsideProject(projDir, a)))) return 'df';
+  if (bin === 'which' && args.length > 0 && args.every((a) => a === '-a' || (!a.startsWith('-') && !a.includes('/') && !a.includes('\\')))) return 'which';
+  if (bin === 'echo' || bin === 'printf') return bin;
   return null;
 }
 
@@ -2104,11 +2405,26 @@ function approveKeys(event) {
 /* ── end #16 ────────────────────────────────────────────────────────────────*/
 
 // After a No: the agent is waiting to hear what to do differently. Point the
-// composer at that conversation and say so; the hint expires quietly.
+// composer at that conversation (and in a room/project channel, pre-seed
+// @<agentName> so the guidance targets ONLY the denied agent rather than
+// broadcasting to the whole channel — N-B4).
 /** @param {string} agentID @param {string} [name] */
 function offerGuidance(agentID, name) {
-  state.guidance = { agent: agentID, until: Date.now() + 2 * 60 * 1000 };
-  input.placeholder = 'Tell ' + (name || 'the agent') + ' what to do differently…';
+  const agentName = name || contactName(agentID) || '';
+  state.guidance = { agent: agentID, name: agentName || undefined, until: Date.now() + 2 * 60 * 1000 };
+  if (isRoomId(state.selected) && agentName) {
+    const mentionPrefix = '@' + agentName + ' ';
+    if (!input.value.trim()) {
+      input.value = mentionPrefix;
+      const pos = input.value.length;
+      input.selectionStart = pos;
+      input.selectionEnd = pos;
+      try { localStorage.setItem(draftKey(), input.value); } catch (_) { /* ignore */ }
+      autogrow();
+      updateChannelTargetBar();
+    }
+  }
+  input.placeholder = 'Tell ' + (agentName || 'the agent') + ' what to do differently…';
   input.focus();
 }
 
@@ -2445,6 +2761,7 @@ function openReplyThread(rootId) {
 }
 
 function closeReplyThread() {
+  actionReturnThreadRootId = null;
   state.openThreadRootId = null;
   hideMentionBar($('thread-mention-bar'));
   const sheet = $('reply-thread-sheet');
@@ -2699,8 +3016,15 @@ function attachBubbleActions(el, meta) {
    double-tap would instantly fire whichever reaction it landed on. Desktop
    paths (contextmenu/dblclick) dispatch no trailing click and skip the guard,
    so a mouse user's immediate click still lands. */
+/** @type {number | null} */
+let actionReturnThreadRootId = null;
+
 /** @param {BubbleMeta} meta @param {{x:number, y:number}} at @param {'menu'|'react'} mode @param {boolean} [ghostGuard] */
 function openActionSheet(meta, at, mode, ghostGuard) {
+  const inThreadDrawer = state.openThreadRootId != null &&
+    !$('reply-thread-sheet')?.classList.contains('hidden');
+  actionReturnThreadRootId = inThreadDrawer ? state.openThreadRootId : null;
+
   /** @param {() => void} fn @returns {() => void} */
   const armed = (fn) => ghostGuard
     ? () => { if (Date.now() - actionOpenedAt < 350) return; fn(); }
@@ -2709,21 +3033,37 @@ function openActionSheet(meta, at, mode, ghostGuard) {
   reactions.innerHTML = '';
   const menuMode = mode === 'menu';
   $('action-quote').classList.toggle('hidden', !menuMode);
-  $('action-thread')?.classList.toggle('hidden', !menuMode);
+  $('action-thread')?.classList.toggle('hidden', !menuMode || inThreadDrawer);
   $('action-copy').classList.toggle('hidden', !menuMode);
   $('action-forward').classList.toggle('hidden', !menuMode);
   $('action-select').classList.toggle('hidden', !menuMode);
   if (menuMode) {
-    $('action-quote').onclick = armed(() => { setQuote(meta); closeActionSheet(); });
+    $('action-quote').onclick = armed(() => {
+      actionReturnThreadRootId = null;
+      state.openThreadRootId = null;
+      setQuote(meta);
+      closeActionSheet();
+    });
     if ($('action-thread')) {
       $('action-thread').onclick = armed(() => {
+        actionReturnThreadRootId = null;
         closeActionSheet();
         openReplyThread(meta.threadId || meta.id);
       });
     }
     $('action-copy').onclick = armed(() => { copyBubbleText(meta.text); closeActionSheet(); });
-    $('action-forward').onclick = armed(() => { closeActionSheet(); openForwardSheet(meta); });
-    $('action-select').onclick = armed(() => { closeActionSheet(); enterSelectMode(meta.id); });
+    $('action-forward').onclick = armed(() => {
+      actionReturnThreadRootId = null;
+      state.openThreadRootId = null;
+      closeActionSheet();
+      openForwardSheet(meta);
+    });
+    $('action-select').onclick = armed(() => {
+      actionReturnThreadRootId = null;
+      state.openThreadRootId = null;
+      closeActionSheet();
+      enterSelectMode(meta.id);
+    });
   } else {
     const mine = state.myReactions.get(meta.id);
     // The quick row: the 6 whitelisted taps (unchanged behaviour), wrapped so the
@@ -3119,7 +3459,12 @@ function firstEmoji(str) {
 }
 
 function closeActionSheet() {
+  const restoreRootId = actionReturnThreadRootId;
+  actionReturnThreadRootId = null;
   closeModal($('action-sheet'));
+  if (restoreRootId != null) {
+    openReplyThread(restoreRootId);
+  }
 }
 
 // Raise the menu AT the press point (touch or cursor), in viewport coordinates.
@@ -3162,7 +3507,15 @@ $('action-sheet').addEventListener('click', (e) => {
   closeActionSheet();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { closeActionSheet(); closeForwardSheet(); closeTermSheet(); closeReplyThread(); }
+  if (e.key === 'Escape') {
+    if (!$('action-sheet').classList.contains('hidden')) {
+      closeActionSheet();
+      return;
+    }
+    closeForwardSheet();
+    closeTermSheet();
+    closeReplyThread();
+  }
 });
 
 /* Send an emoji reaction. The badge itself arrives via the daemon's echoed

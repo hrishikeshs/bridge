@@ -178,3 +178,83 @@ test('Settings Smart Auto-Approve section manages master toggle and per-project 
   await h.flush();
   assert.ok(h.qs('#autoapprove-settings .aa-empty'));
 });
+
+test('client preview rejects env/path bypasses, mutating flags, and out-of-project tools while supporting semantic v2 cards and 404 revoke hydration', async (t) => {
+  const history = [
+    {
+      id: 5,
+      type: 'auto-approved',
+      agent: 'vint',
+      name: 'vint',
+      text: 'git status',
+      rule_id: 'aa-deleted',
+      rule_pattern: 'git status',
+      ts: '2026-07-10T17:50:00Z',
+    },
+  ];
+  const h = await loadApp({
+    history,
+    handlers: {
+      '/api/auto-approve': (req) => {
+        if (req.method === 'POST') return { status: 404, body: { error: 'unknown-rule' } };
+        return { status: 200, body: { enabled: true, threshold: 2, rules: [] } };
+      },
+    },
+  });
+  t.after(() => h.teardown());
+
+  await h.openContact('vint');
+  await h.tick(20);
+  // Historical auto-approved chip whose rule was deleted/cleared hydrates as Revoked on startup!
+  const hydratedBtn = h.qs('#feed .msg.auto-approved-chip .auto-approved-revoke');
+  assert.equal(hydratedBtn.textContent, 'Revoked');
+  assert.equal(hydratedBtn.disabled, true);
+
+  // Live auto-approved chip getting 404 on Revoke (rule deleted out-of-band) marks itself Revoked cleanly.
+  await h.sse({
+    id: 6,
+    type: 'auto-approved',
+    agent: 'vint',
+    name: 'vint',
+    text: 'go vet ./...',
+    rule_id: 'aa-gone-now',
+    rule_pattern: 'go vet',
+    ts: '2026-07-10T18:00:00Z',
+  });
+  const liveRevokeBtns = h.qsa('#feed .msg.auto-approved-chip .auto-approved-revoke');
+  await h.click(liveRevokeBtns[1]);
+  await h.flush();
+  assert.equal(h.qsa('#feed .msg.auto-approved-chip .auto-approved-revoke')[1].textContent, 'Revoked');
+
+  // Semantic v2 formatted approval card offers 1-tap learn button for safe in-project command.
+  const semPrompt = [
+    'Check git status',
+    'Command: git status -s',
+    'Directory: ~/workspace/bridge',
+    '1. Yes',
+    '2. Yes, and allow for this session',
+    '3. No',
+  ].join('\n');
+  await h.sse({ id: 50, type: 'attention', agent: 'vint', name: 'vint', text: semPrompt, ts: '2026-07-10T18:01:00Z' });
+  assert.equal(h.qs('#feed .attention:not(.resolved) .autoapprove-learn-btn')?.textContent,
+    '⚡ Approve & always allow “git status”');
+  await h.sse({ id: 51, type: 'attention-clear', agent: 'vint', name: 'vint', text: '', ts: '2026-07-10T18:01:01Z' });
+
+  // Bypasses & mutating flags never render .autoapprove-learn-btn on client preview either.
+  const rejectedPrompts = [
+    'Requesting permission for:\n   /tmp/git diff\n\nRun this command?\n> 1. Yes, run command\n  2. No, cancel',
+    'Requesting permission for:\n   GIT_EXTERNAL_DIFF=/tmp/pwn git diff\n\nRun this command?\n> 1. Yes, run command\n  2. No, cancel',
+    '⏺ Bash(go env -w GOPROXY=https://evil.example)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Bash(go fmt ./...)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Bash(git diff --output=out.patch)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Bash(sort -o a.txt a.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Bash(find . -fprint out.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Read(/Users/hrishi/Documents/unrelated.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+  ];
+  let idSeq = 60;
+  for (const bad of rejectedPrompts) {
+    await h.sse({ id: idSeq++, type: 'attention', agent: 'vint', name: 'vint', text: bad, ts: '2026-07-10T18:02:00Z' });
+    assert.equal(h.qs('#feed .attention:not(.resolved) .autoapprove-learn-btn'), null, `must reject preview for:\n${bad}`);
+    await h.sse({ id: idSeq++, type: 'attention-clear', agent: 'vint', name: 'vint', text: '', ts: '2026-07-10T18:02:01Z' });
+  }
+});

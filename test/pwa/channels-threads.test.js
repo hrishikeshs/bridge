@@ -324,3 +324,121 @@ test('Magnus project card offers one-tap jump into its #project channel', async 
   assert.equal(h.$('thread-name').textContent, '#options-whisper');
 });
 
+test('bidirectional unread sync between #project channel and member 1:1 DMs (N-B1)', async (t) => {
+  const h = await loadApp({ status: projectStatus() });
+  t.after(() => h.teardown());
+
+  // Inbound reply from wise-deer raises unread on BOTH #options-whisper and wise-deer's 1:1 row,
+  // while total unread in title/tab-badge counts it once (1, not 2).
+  await h.sse({ id: 201, type: 'reply', agent: 'wise-deer', name: 'wise-deer', text: 'New IV surface', ts: '2026-07-10T18:10:00Z' });
+  assert.equal(h.document.title, '(1) bridge');
+  assert.equal(h.$('tab-chats-badge').textContent, '1');
+  assert.ok(h.qs('#contact-list .row[data-contact-id="room:project:optwhisper12"] .row-badge'), '#options-whisper shows unread badge');
+  assert.ok(h.qs('#contact-list .row[data-contact-id="wise-deer"] .row-badge'), 'wise-deer DM row shows unread badge');
+
+  // Reading inside #options-whisper clears BOTH #options-whisper AND wise-deer's 1:1 unread cursor.
+  await h.openContact('#options-whisper');
+  h.win.history.replaceState({}, '', '#/');
+  h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
+  await h.tick(20);
+  assert.equal(h.document.title, 'bridge');
+  assert.equal(h.$('tab-chats-badge').classList.contains('hidden'), true);
+  assert.equal(h.qs('#contact-list .row[data-contact-id="room:project:optwhisper12"] .row-badge'), null);
+  assert.equal(h.qs('#contact-list .row[data-contact-id="wise-deer"] .row-badge'), null);
+
+  // Symmetrically, reading a new calm-wolf reply in calm-wolf's 1:1 DM clears #options-whisper's unread badge too.
+  await h.sse({ id: 202, type: 'reply', agent: 'calm-wolf', name: 'calm-wolf', text: 'Direct reply', ts: '2026-07-10T18:11:00Z' });
+  assert.ok(h.qs('#contact-list .row[data-contact-id="room:project:optwhisper12"] .row-badge'));
+  await h.openContact('calm-wolf');
+  h.win.history.replaceState({}, '', '#/');
+  h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
+  await h.tick(20);
+  assert.equal(h.document.title, 'bridge');
+  assert.equal(h.qs('#contact-list .row[data-contact-id="room:project:optwhisper12"] .row-badge'), null);
+});
+
+test('Focus mode keeps alerting #project channel visible even when messages are quiet (N-B2)', async (t) => {
+  const st = projectStatus();
+  st.contacts[0].attention = true; // wise-deer needs approval
+  // Add active messages on two OTHER rows so FOCUS_FLOOR (2) is already satisfied without #options-whisper.
+  const nowIso = new Date().toISOString();
+  const history = [
+    { id: 1, type: 'reply', agent: 'vint', name: 'vint', text: 'recent 1', ts: nowIso },
+    { id: 2, type: 'peer', agent: 'room:crew', name: 'vint', text: 'recent 2', ts: nowIso },
+  ];
+  const h = await loadApp({ status: st, history });
+  t.after(() => h.teardown());
+
+  await h.click('focus-btn');
+  const visibleIds = h.qsa('#contact-list .row').map((el) => el.dataset.contactId);
+  assert.ok(visibleIds.includes('room:project:optwhisper12'), 'alerting #options-whisper row stays visible under Focus');
+});
+
+test('bubble gestures inside #reply-thread-sheet restore the thread drawer on Copy/React/Escape and exit cleanly on Quote (N-B3)', async (t) => {
+  const h = await loadApp({ status: projectStatus() });
+  t.after(() => h.teardown());
+
+  await h.openContact('#options-whisper');
+  await h.sse({ id: 300, type: 'reply', agent: 'wise-deer', name: 'wise-deer', text: 'Root thread msg', ts: '2026-07-10T18:20:00Z' });
+
+  // Open reply thread drawer on event 300.
+  h.dispatch('contextmenu', h.qs('#feed .msg.reply'));
+  await h.flush();
+  await h.click('action-thread');
+  await h.tick(20);
+  assert.equal(h.$('reply-thread-sheet').classList.contains('hidden'), false);
+
+  // Double-click root bubble INSIDE #reply-thread-sheet -> react -> thread drawer stays restored!
+  const inDrawerBubble = h.qs('#reply-thread-body .msg.reply');
+  h.dispatch('dblclick', inDrawerBubble);
+  await h.flush();
+  const thumbs = h.qsa('#action-reactions .action-reaction').find((b) => b.textContent === '👍');
+  await h.click(thumbs);
+  await h.tick(20);
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true);
+  assert.equal(h.$('reply-thread-sheet').classList.contains('hidden'), false, 'thread drawer restored after reaction');
+
+  // Right-click inside #reply-thread-sheet -> Escape closes action-sheet and restores thread drawer!
+  h.dispatch('contextmenu', h.qs('#reply-thread-body .msg.reply'));
+  await h.flush();
+  assert.equal(h.$('action-thread').classList.contains('hidden'), true, 'nested Reply in thread hidden inside drawer');
+  h.document.dispatchEvent(new h.win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await h.tick(20);
+  assert.equal(h.$('action-sheet').classList.contains('hidden'), true);
+  assert.equal(h.$('reply-thread-sheet').classList.contains('hidden'), false, 'Escape on action-sheet restores thread drawer');
+
+  // Right-click inside #reply-thread-sheet -> Quote transitions cleanly to main composer and closes thread drawer.
+  h.dispatch('contextmenu', h.qs('#reply-thread-body .msg.reply'));
+  await h.flush();
+  await h.click('action-quote');
+  await h.tick(20);
+  assert.equal(h.$('reply-thread-sheet').classList.contains('hidden'), true);
+  assert.equal(h.$('quote-chip').classList.contains('hidden'), false);
+});
+
+test('tapping No on an approval card inside #project pre-seeds @agent and preserves guidance placeholder (N-B4)', async (t) => {
+  const h = await loadApp({ status: projectStatus() });
+  t.after(() => h.teardown());
+
+  await h.openContact('#options-whisper');
+  await h.sse({
+    id: 400,
+    type: 'attention',
+    agent: 'wise-deer',
+    name: 'wise-deer',
+    text: 'Run deployment?\n❯ 1. Yes\n  3. No, and tell Claude what to do differently',
+    ts: '2026-07-10T18:25:00Z',
+  });
+
+  const denyBtn = h.qsa('#feed .keys .key-opt').find((b) => b.classList.contains('deny'));
+  await h.click(denyBtn);
+  await h.flush();
+
+  assert.equal(h.$('msg-input').value, '@wise-deer ');
+  assert.equal(h.$('channel-target-label').textContent, 'To: @wise-deer only');
+  assert.match(h.$('msg-input').placeholder, /Tell wise-deer what to do differently/);
+
+  // Incoming SSE re-render does NOT wipe the guidance placeholder while active.
+  await h.sse({ id: 401, type: 'attention-clear', agent: 'wise-deer', name: 'wise-deer', text: '', ts: '2026-07-10T18:25:02Z' });
+  assert.match(h.$('msg-input').placeholder, /Tell wise-deer what to do differently/);
+});
