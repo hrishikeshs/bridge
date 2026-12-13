@@ -5,27 +5,48 @@ package main
 // and what one line should the push notification carry (firstPromptLine).
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
+// approvedPromptSuppressionTTL bounds how long a just-approved dialog signature
+// stays suppressed when no clean (dialog-free) attest frame arrives in between.
+// Two attest intervals (~25s) absorb a stale scrollback tail after approval,
+// while ensuring an identical follow-up prompt (or a dropped key) can never
+// wedge delivery behind "held — at-prompt" indefinitely.
+const approvedPromptSuppressionTTL = 25 * time.Second
+
+// promptNow is overridden in tests for deterministic TTL checks.
+var promptNow = time.Now
+
+type promptSuppressionEntry struct {
+	sig   string
+	until time.Time
+}
+
 // A terminal approval may leave the just-answered dialog in a client's
-// scrollback-derived screen tail for several attests. Remember its signature
-// until one clean snapshot is observed so that stale evidence cannot reopen the
-// card and re-ring the phone. A different signature is never suppressed.
+// scrollback-derived screen tail for an attest or two. Remember its full-dialog
+// fingerprint until either one clean snapshot is observed or the short TTL
+// expires, so stale evidence cannot reopen the card while a new prompt (even
+// one sharing a wrapped first line) raises immediately.
 var approvedPromptSuppression = struct {
 	sync.Mutex
-	byContact map[string]string
-}{byContact: map[string]string{}}
+	byContact map[string]promptSuppressionEntry
+}{byContact: map[string]promptSuppressionEntry{}}
 
 func suppressApprovedPrompt(contactID, sig string) {
 	if contactID == "" || sig == "" {
 		return
 	}
 	approvedPromptSuppression.Lock()
-	approvedPromptSuppression.byContact[contactID] = sig
+	approvedPromptSuppression.byContact[contactID] = promptSuppressionEntry{
+		sig:   sig,
+		until: promptNow().Add(approvedPromptSuppressionTTL),
+	}
 	approvedPromptSuppression.Unlock()
 }
 
@@ -38,14 +59,32 @@ func clearApprovedPromptSuppression(contactID string) {
 func isApprovedPromptSuppressed(contactID, sig string) bool {
 	approvedPromptSuppression.Lock()
 	defer approvedPromptSuppression.Unlock()
-	return sig != "" && approvedPromptSuppression.byContact[contactID] == sig
+	if sig == "" {
+		return false
+	}
+	entry, ok := approvedPromptSuppression.byContact[contactID]
+	if !ok {
+		return false
+	}
+	if promptNow().After(entry.until) {
+		delete(approvedPromptSuppression.byContact, contactID)
+		return false
+	}
+	return entry.sig == sig
 }
 
 func hasApprovedPromptSuppression(contactID string) bool {
 	approvedPromptSuppression.Lock()
 	defer approvedPromptSuppression.Unlock()
-	_, ok := approvedPromptSuppression.byContact[contactID]
-	return ok
+	entry, ok := approvedPromptSuppression.byContact[contactID]
+	if !ok {
+		return false
+	}
+	if promptNow().After(entry.until) {
+		delete(approvedPromptSuppression.byContact, contactID)
+		return false
+	}
+	return true
 }
 
 // promptTailWindow returns the last maxLines lines of pane after stripping
@@ -298,21 +337,63 @@ func firstPromptLine(pane string) string {
 // between each other. Real dialogs are tool calls (captured verbatim); the
 // fallback is the rare unrecognized shape, and it fails safe toward the
 // existing behavior (no worse than today), never toward a wrong caption.
+// promptSignature returns a stable fingerprint of the active permission dialog
+// block (header/question, Reason, ALL wrapped command lines, and options) while
+// excluding scrollback/spinner lines above the dialog. Using the dialog block
+// instead of only firstPromptLine prevents two distinct wrapped commands that
+// share their first `$ ...` line from colliding and suppressing each other.
+func promptSignature(pane string) string {
+	lines := promptTailWindow(pane, 22)
+	if len(lines) == 0 {
+		return ""
+	}
+	start := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		low := strings.ToLower(trimmed)
+		if strings.HasPrefix(low, "would you like to") ||
+			strings.HasPrefix(low, "requesting permission for:") ||
+			strings.HasPrefix(low, "accessing workspace:") ||
+			strings.HasPrefix(low, "do you want to") ||
+			strings.HasPrefix(low, "do you trust") ||
+			toolCallRe.MatchString(strings.TrimSpace(strings.TrimLeft(trimmed, "⏺ "))) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		start = len(lines) - 12
+		if start < 0 {
+			start = 0
+		}
+	}
+	norm := make([]string, 0, len(lines)-start)
+	for _, line := range lines[start:] {
+		norm = append(norm, strings.TrimRight(line, " \t"))
+	}
+	sum := sha256.Sum256([]byte(strings.Join(norm, "\n")))
+	return "fp:" + hex.EncodeToString(sum[:12])
+}
+
 func raiseOrRefreshPrompt(c *Contact, snapshot string) {
 	if !looksLikePrompt(snapshot) {
 		clearApprovedPromptSuppression(c.ID)
 		return
 	}
-	sig := firstPromptLine(snapshot)
+	caption := firstPromptLine(snapshot)
+	sig := promptSignature(snapshot)
+	if sig == "" {
+		sig = caption
+	}
 	if isApprovedPromptSuppressed(c.ID, sig) {
 		return
 	}
 	switch registry.MarkPrompt(c.ID, sig) {
 	case promptRaised, promptRefreshed:
 		Emit("attention", c.ID, c.Name, snapshot)
-		notifyPush(c.Name+" needs you", sig, "attn-"+c.ID, c.ID)
+		notifyPush(c.Name+" needs you", caption, "attn-"+c.ID, c.ID)
 		markAttnPushed(c.ID)
-		dispatchPluginEvent("permission.prompt", c, map[string]any{"prompt": sig})
+		dispatchPluginEvent("permission.prompt", c, map[string]any{"prompt": caption})
 	}
 }
 

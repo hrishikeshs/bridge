@@ -6,7 +6,11 @@ package main
 // dialog and blind-selects its highlighted option. They parse only text, so
 // they test directly.
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // A real Claude Code permission dialog, as capture-pane renders it: the
 // option list is line-anchored (no box border ahead of the ❯/number) and the ❯
@@ -378,5 +382,106 @@ func TestConsecutiveCodexAndAgyCommandsRefreshCard(t *testing.T) {
 	}
 	if got := r.MarkPrompt("c1", sig2); got != promptRefreshed {
 		t.Fatalf("second distinct agy prompt = %v, want promptRefreshed", got)
+	}
+}
+
+// Regression for the wrapped-command suppression collision + unbounded TTL:
+// two consecutive Codex prompts that share the exact same wrapped first `$ ...`
+// line (differing only on line 2 and Reason) must NOT suppress each other, and
+// even an identical prompt must automatically re-raise once the suppression TTL
+// elapses if it is still on screen.
+func TestWrappedPromptDoesNotCollideAndSuppressionExpires(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	oldNow := promptNow
+	now := time.Date(2026, 12, 12, 22, 20, 0, 0, time.UTC)
+	promptNow = func() time.Time { return now }
+	registry = &Registry{
+		contacts: map[string]*Contact{"c1": {ID: "c1", Name: "wise-deer", Status: "live", Health: "ok"}},
+		mailbox:  map[string][]MailMessage{},
+		flushing: map[string]bool{},
+	}
+	clearApprovedPromptSuppression("c1")
+	t.Cleanup(func() {
+		clearApprovedPromptSuppression("c1")
+		registry = oldRegistry
+		promptNow = oldNow
+	})
+
+	wrapped1 := `
+  ▸ 2 tool calls · Running 4s
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Read local contacts to find keen-lynx
+
+  $ jq -r '.token | "header = \"Authorization: Bearer \(.)\""' /Users/hrishikeshs/.bridge/daemon.json | curl -fsS --config -
+  http://127.0.0.1:8378/local/contacts | jq '[.[] | select(.name == "keen-lynx")]'
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+`
+	wrapped2 := `
+  ▸ 2 tool calls · Running 9s
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Inspect only the shape of local contacts
+
+  $ jq -r '.token | "header = \"Authorization: Bearer \(.)\""' /Users/hrishikeshs/.bridge/daemon.json | curl -fsS --config -
+  http://127.0.0.1:8378/local/contacts | jq '{type:type,keys:keys}'
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+`
+	// Verify spinner/scrollback noise above the dialog does NOT change signature.
+	wrapped1LaterTick := strings.Replace(wrapped1, "Running 4s", "Running 14s", 1)
+	if promptSignature(wrapped1) != promptSignature(wrapped1LaterTick) {
+		t.Fatal("scrollback line above dialog changed promptSignature (would flap card)")
+	}
+	if promptSignature(wrapped1) == promptSignature(wrapped2) {
+		t.Fatal("distinct wrapped commands collided on promptSignature")
+	}
+
+	c := registry.Resolve("c1")
+	raiseOrRefreshPrompt(c, wrapped1)
+	opened := registry.Resolve("c1")
+	if !opened.PromptOpen {
+		t.Fatal("wrapped1 did not open prompt")
+	}
+	// Approve wrapped1 (suppresses wrapped1's fingerprint).
+	suppressApprovedPrompt("c1", opened.PromptSig)
+	registry.SetPrompt("c1", false)
+
+	// Immediately receiving wrapped2 (before any clean frame!) MUST raise.
+	raiseOrRefreshPrompt(c, wrapped2)
+	opened2 := registry.Resolve("c1")
+	if !opened2.PromptOpen {
+		t.Fatal("wrapped2 was wrongly suppressed by wrapped1's first-line collision")
+	}
+
+	// Now approve wrapped2; re-attesting wrapped2 within TTL stays suppressed,
+	// but after TTL elapses it automatically re-raises instead of wedging forever.
+	suppressApprovedPrompt("c1", opened2.PromptSig)
+	registry.SetPrompt("c1", false)
+	now = now.Add(10 * time.Second)
+	raiseOrRefreshPrompt(c, wrapped2)
+	if registry.Resolve("c1").PromptOpen {
+		t.Fatal("identical stale tail reopened within suppression TTL")
+	}
+	now = now.Add(approvedPromptSuppressionTTL)
+	raiseOrRefreshPrompt(c, wrapped2)
+	if !registry.Resolve("c1").PromptOpen {
+		t.Fatal("identical prompt failed to re-raise after suppression TTL expired")
 	}
 }
