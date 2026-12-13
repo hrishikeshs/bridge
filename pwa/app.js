@@ -57,7 +57,7 @@ import { renderList, updateUnreadTotals } from './list.js';
 // Mobile Magnus: hamburger drawer, #/magnus roster, review reader, and Phase 2 intents.
 import {
   refreshMagnus, handleMagnusSSE, handleMagnusIntentSSE, rehydratePendingIntents,
-  closeMagnusSheets, updateNavActive, renderMagnus,
+  closeMagnusSheets, updateNavActive, renderMagnus, magnusAgentForContact,
 } from './magnus.js';
 // settings.js imports renderList from this core (its toggleFocus re-renders the
 // list); re-export the binding so that import resolves here — keeping renderList
@@ -330,6 +330,7 @@ async function runInit() {
   // #/c/<id>) — straight into that contact's thread. restoreView validates
   // the id against the roster (a crafted id must not select a real target).
   if (!state.routeReady) restoreView();
+  if (state.view !== 'magnus') void refreshMagnus();
   connectEvents();
   // One-time wiring, guarded: init() re-runs (showOffline retry loop, the
   // pair button), and unguarded it stacked a duplicate interval and listener
@@ -1080,6 +1081,7 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
     if ($('thread-status').textContent !== 'everyone') $('thread-status').textContent = 'everyone';
     $('stop-btn').classList.add('hidden');
     $('term-btn').classList.add('hidden');
+    $('thread-magnus-btn')?.classList.add('hidden');
     renderContextGauge(null);   // ── context gauge ── rooms have no bar
     return;
   }
@@ -1091,6 +1093,7 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   const offline = !c || c.status === 'offline';
   $('stop-btn').classList.toggle('hidden', offline);
   $('term-btn').classList.toggle('hidden', offline);
+  $('thread-magnus-btn')?.classList.toggle('hidden', !magnusAgentForContact(state.selected));
   renderContextGauge(c);   // ── context gauge ── ≥70% only; enabled iff idle
 }
 

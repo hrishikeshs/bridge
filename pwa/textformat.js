@@ -175,8 +175,111 @@ export function richText(text) {
     appendThinking(container, match[1].trim());
     cursor = re.lastIndex;
   }
-  appendPlain(container, text.slice(cursor).replace(/\[response\]/g, '').trim());
+  appendPlain(container, text.slice(cursor).replace(/\[(?:end[- ]?|\/)?response\]/gi, '').trim());
   return container;
+}
+
+/**
+ * Structured block markdown renderer (headings, fenced code blocks, lists,
+ * blockquotes, and paragraphs) built purely from DOM nodes (never innerHTML)
+ * for review reports, findings, and multi-section summaries.
+ * @param {string} [text]
+ * @returns {HTMLElement}
+ */
+export function structuredMarkdown(text) {
+  const root = document.createElement('div');
+  root.className = 'md-doc';
+  const cleaned = String(text || '').replace(/\r\n/g, '\n').replace(/\[(?:end[- ]?|\/)?response\]/gi, '').trim();
+  if (!cleaned) return root;
+
+  const lines = cleaned.split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // Fenced code block: ```lang ... ```
+    const fence = line.match(/^\s*```(\S*)\s*$/);
+    if (fence) {
+      i++;
+      const buf = [];
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        buf.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++; // skip closing fence
+      const pre = document.createElement('pre');
+      pre.className = 'md-pre';
+      const code = document.createElement('code');
+      if (fence[1]) code.dataset.lang = fence[1];
+      code.textContent = buf.join('\n');
+      pre.appendChild(code);
+      root.appendChild(pre);
+      continue;
+    }
+
+    // ATX Heading: # .. ####
+    const hMatch = line.match(/^(#{1,4})\s+(.+?)\s*$/);
+    if (hMatch) {
+      const level = Math.min(4, hMatch[1].length);
+      const h = document.createElement(level <= 2 ? 'h3' : 'h4');
+      h.className = 'md-heading md-h' + level;
+      appendRich(h, hMatch[2]);
+      root.appendChild(h);
+      i++;
+      continue;
+    }
+
+    // Blockquote: > ...
+    if (/^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      const bq = document.createElement('blockquote');
+      bq.className = 'md-quote';
+      appendRich(bq, qLines.join('\n'));
+      root.appendChild(bq);
+      continue;
+    }
+
+    // Unordered or ordered list
+    const ulMatch = line.match(/^\s*[-*•]\s+(.+)$/);
+    const olMatch = !ulMatch && line.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (ulMatch || olMatch) {
+      const isOl = !!olMatch;
+      const listEl = document.createElement(isOl ? 'ol' : 'ul');
+      listEl.className = 'md-list';
+      const itemRe = isOl ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*•]\s+(.+)$/;
+      while (i < lines.length) {
+        const m = lines[i].match(itemRe);
+        if (!m) break;
+        const li = document.createElement('li');
+        appendRich(li, m[1]);
+        listEl.appendChild(li);
+        i++;
+      }
+      root.appendChild(listEl);
+      continue;
+    }
+
+    // Ordinary paragraph (collect consecutive non-special lines)
+    const pLines = [];
+    while (i < lines.length && lines[i].trim() &&
+           !/^\s*```/.test(lines[i]) &&
+           !/^#{1,4}\s+/.test(lines[i]) &&
+           !/^\s*>\s?/.test(lines[i]) &&
+           !/^\s*(?:[-*•]|\d+[.)])\s+/.test(lines[i])) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement('p');
+    p.className = 'md-para';
+    appendRich(p, pLines.join('\n'));
+    root.appendChild(p);
+  }
+  return root;
 }
 
 /** @param {HTMLElement} container @param {string} chunk */
@@ -304,7 +407,7 @@ export function firstLine(text) {
 export function plainPreview(text) {
   return (text || '')
     .replace(/\[thinking\][\s\S]*?(?:\[end-thinking\]|\[\/thinking\]|(?=\[response\])|$)/g, '')
-    .replace(/\[response\]/g, '')
+    .replace(/\[(?:end[- ]?|\/)?response\]/gi, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\*([^*\n]+)\*/g, '$1')
     .replace(/`([^`]+)`/g, '$1')

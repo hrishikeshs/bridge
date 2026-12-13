@@ -100,9 +100,29 @@ export function renderList() {
 // document.title prefix; both cleared when everything is read.
 export function updateUnreadTotals() {
   let total = 0;
-  for (const c of state.contacts) total += unreadCount(c.id);
-  for (const r of state.rooms) total += unreadCount(r.id);   // #crew unreads count too
+  let anyAttn = false;
+  for (const c of state.contacts) {
+    total += unreadCount(c.id);
+    if (contactNeedsAttention(c)) anyAttn = true;
+  }
+  for (const r of state.rooms) {
+    if (r.kind === 'project') continue;   // member unreads already counted on contacts
+    total += unreadCount(r.id);           // #crew unreads count too
+  }
   document.title = total > 0 ? '(' + total + ') bridge' : 'bridge';
+  const tabBadge = $('tab-chats-badge');
+  if (tabBadge) {
+    if (anyAttn) {
+      tabBadge.textContent = total > 0 ? `! ${total}` : '!';
+      tabBadge.className = 'bottom-tab-badge attn';
+    } else if (total > 0) {
+      tabBadge.textContent = total > 99 ? '99+' : String(total);
+      tabBadge.className = 'bottom-tab-badge unread';
+    } else {
+      tabBadge.textContent = '';
+      tabBadge.className = 'bottom-tab-badge hidden';
+    }
+  }
   if ('setAppBadge' in navigator) {
     if (total > 0) navigator.setAppBadge(total).catch(() => {});
     else if ('clearAppBadge' in navigator) navigator.clearAppBadge().catch(() => {});

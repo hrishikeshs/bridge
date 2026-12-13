@@ -59,7 +59,7 @@
     <!-- LIST VIEW — the conversation list; the home screen. -->
     <section id="list-view">
       <header class="list-header">
-        <button id="menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰</button>
+        <button id="menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰<span id="menu-attn-dot" class="menu-attn-dot hidden" aria-hidden="true"></span></button>
         <img class="brand-logo" src="/icons/icon-192.png" alt="" width="30" height="30">
         <span id="list-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">bridge</span>
         <button id="focus-btn" title="Focus — only your recent chats" aria-pressed="false">Focus</button>
@@ -84,6 +84,8 @@
           <span id="thread-name" role="heading" aria-level="1" tabindex="-1"></span>
           <span id="thread-status" class="thread-status" role="status" aria-live="polite"></span>
         </div>
+        <!-- Magnus Agent Inspector: one-tap jump to lifecycle/metadata sheet for Magnus-hosted contacts. -->
+        <button id="thread-magnus-btn" class="hidden" title="Magnus agent details" aria-label="Magnus agent details">🧭</button>
         <!-- Live Terminal Peek: read-only tail of the agent's terminal. -->
         <button id="term-btn" class="hidden" title="Live terminal" aria-label="Live terminal">&gt;_</button>
         <!-- Interrupt: a bare Escape to the agent — stop mid-thought. Visible
@@ -133,15 +135,18 @@
       <header class="magnus-header">
         <button id="magnus-menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰</button>
         <span id="magnus-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">Magnus</span>
-        <button id="magnus-dnd-pill" type="button" class="magnus-pill magnus-pill-dnd hidden" aria-pressed="false" title="Toggle Do Not Disturb">DND</button>
         <span id="magnus-attn-pill" class="magnus-pill magnus-pill-attn hidden" role="status"></span>
         <button id="magnus-new-btn" type="button" class="magnus-new-btn hidden" aria-label="New Magnus agent">+ New</button>
         <button id="magnus-refresh" title="Refresh Magnus" aria-label="Refresh Magnus">↻</button>
         <span id="conn-dot3" class="dot" role="img" aria-label="Disconnected"></span>
       </header>
       <div class="magnus-toolbar">
-        <input id="magnus-search" type="search" placeholder="Search agents, projects, expertise…"
-               autocomplete="off" aria-label="Search Magnus">
+        <div class="magnus-search-row">
+          <input id="magnus-search" type="search" placeholder="Search agents, projects, expertise…"
+                 autocomplete="off" aria-label="Search Magnus">
+          <button id="magnus-dnd-pill" type="button" class="magnus-pill magnus-pill-dnd hidden" aria-pressed="false" title="Toggle Do Not Disturb">DND</button>
+        </div>
+        <div id="magnus-project-filter-bar" class="magnus-project-filter-bar hidden"></div>
         <div id="magnus-filters" class="magnus-filters" role="tablist" aria-label="Magnus filters">
           <button class="magnus-chip active" data-filter="all" role="tab" aria-selected="true">All</button>
           <button class="magnus-chip" data-filter="active" role="tab" aria-selected="false">Active</button>
@@ -156,6 +161,21 @@
         <div id="magnus-content"></div>
       </div>
     </section>
+
+    <!-- THUMB-ZONE PRIMARY SWITCHER — visible on Chats (#/) and Magnus (#/magnus),
+         hidden inside an open chat thread so the composer owns the bottom edge. -->
+    <nav id="bottom-tabs" class="bottom-tabs" aria-label="Surface switcher">
+      <button id="tab-chats" class="bottom-tab active" type="button" aria-current="page">
+        <span class="bottom-tab-icon" aria-hidden="true">💬</span>
+        <span class="bottom-tab-label">Chats</span>
+        <span id="tab-chats-badge" class="bottom-tab-badge hidden"></span>
+      </button>
+      <button id="tab-magnus" class="bottom-tab" type="button">
+        <span class="bottom-tab-icon" aria-hidden="true">🧭</span>
+        <span class="bottom-tab-label">Magnus</span>
+        <span id="tab-magnus-badge" class="bottom-tab-badge hidden"></span>
+      </button>
+    </nav>
 
     <!-- NAVIGATION DRAWER — slide-over menu from the hamburger button. -->
     <div id="nav-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="nav-title">

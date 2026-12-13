@@ -50,6 +50,9 @@ interface Contact {
 interface Room {
   id: string;
   name: string;
+  kind?: 'crew' | 'project' | string;
+  directory?: string;
+  members?: string[];
 }
 
 /** A stored/streamed event (SSE /api/events + /api/history). Mirrors the Go

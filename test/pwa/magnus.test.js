@@ -932,3 +932,131 @@ test('Phase 2 B4: Unstructured proxy 503 preserves create recovery, while Bridge
     h.teardown();
   }
 });
+
+test('Pass 1: bottom thumb-zone tabs, badges, thread Magnus inspector, and [end-response] cleanup', async () => {
+  const h = await loadApp({
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: sampleSnapshot() }),
+    },
+  });
+  try {
+    await h.flush();
+    // Background Magnus load lights up tab badge and menu attention dot immediately
+    assert.equal(h.$('tab-chats').classList.contains('active'), true);
+    assert.equal(h.$('tab-magnus-badge').classList.contains('hidden'), false);
+    assert.match(h.$('tab-magnus-badge').textContent, /^!\s*2$/); // 1 attn + 1 unread review
+    assert.equal(h.$('menu-attn-dot').classList.contains('hidden'), false);
+
+    // Unread reply strips [end-response] from bubble and list preview, and updates Chats tab badge
+    await h.sse({
+      id: 901,
+      type: 'reply',
+      agent: 'vint',
+      name: 'vint',
+      text: '[thinking]checking layout[end-thinking][response]All mobile targets are 44px+[end-response]',
+      ts: '2026-12-13T00:10:00Z',
+    });
+    assert.equal(h.$('tab-chats-badge').textContent, '1');
+    const vintRow = h.qsa('#contact-list .row').find((r) => r.dataset.contactId === 'vint');
+    assert.doesNotMatch(vintRow.querySelector('.row-preview').textContent, /\[end-response\]/);
+
+    // Switch to Magnus via bottom tab
+    await h.click('tab-magnus');
+    await h.flush();
+    assert.equal(h.win.location.hash, '#/magnus');
+    assert.equal(h.$('tab-magnus').classList.contains('active'), true);
+    assert.equal(h.$('tab-chats').classList.contains('active'), false);
+
+    // Open bridged agent thread -> thread header shows Magnus inspector button (🧭)
+    await h.click('tab-chats');
+    await h.flush();
+    await h.openContact('vint');
+    assert.equal(h.$('thread-magnus-btn').classList.contains('hidden'), false);
+    const feedText = h.$('feed').textContent;
+    assert.match(feedText, /All mobile targets are 44px\+/);
+    assert.doesNotMatch(feedText, /\[end-response\]/);
+
+    await h.click('thread-magnus-btn');
+    assert.equal(h.$('magnus-agent-sheet').classList.contains('hidden'), false);
+    assert.equal(h.$('magnus-agent-title').textContent, 'Neon');
+    // Already in vint's thread -> no redundant "Open chat thread ->" button
+    const btns = h.qsa('#magnus-agent-body button').map((b) => b.textContent);
+    assert.ok(!btns.some((t) => /Open chat thread/.test(t)), 'omits Open chat thread when already in that thread');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Pass 1: smart roster sorting, >3 archived collapse, interactive project filter, and structured review markdown', async () => {
+  const snap = sampleSnapshot({
+    agents: [
+      { id: 'z-idle', bridge_contact_id: null, name: 'zeta', directory: '/Users/hrishikeshs/workspace', project_id: 'proj-ws', provider: 'claude', model: null, kind: 'interactive', status: 'running', health: 'ok', expertise: [], attention_count: 0, busy: false, created_at: '2024-07-01T00:00:00Z', purged_at: null },
+      { id: 'a-attn', bridge_contact_id: 'vint', name: 'alpha', directory: '/Users/hrishikeshs/workspace', project_id: 'proj-ws', provider: 'agy', model: null, kind: 'interactive', status: 'running', health: 'healthy', expertise: [], attention_count: 1, busy: false, created_at: '2024-07-02T00:00:00Z', purged_at: null },
+      { id: 'arch-1', bridge_contact_id: null, name: 'arch-old', directory: '/Users/hrishikeshs/workspace', project_id: 'proj-ws', provider: 'claude', model: null, kind: 'interactive', status: 'purged', health: null, expertise: [], attention_count: 0, busy: false, created_at: '2024-06-01T00:00:00Z', purged_at: '2024-06-02T00:00:00Z' },
+      { id: 'arch-2', bridge_contact_id: null, name: 'arch-mid1', directory: '/Users/hrishikeshs/workspace/magnus', project_id: 'proj-mag', provider: 'claude', model: null, kind: 'interactive', status: 'purged', health: null, expertise: [], attention_count: 0, busy: false, created_at: '2024-06-03T00:00:00Z', purged_at: '2024-06-04T00:00:00Z' },
+      { id: 'arch-3', bridge_contact_id: null, name: 'arch-mid2', directory: '/Users/hrishikeshs/workspace/magnus', project_id: 'proj-mag', provider: 'claude', model: null, kind: 'interactive', status: 'purged', health: null, expertise: [], attention_count: 0, busy: false, created_at: '2024-06-05T00:00:00Z', purged_at: '2024-06-06T00:00:00Z' },
+      { id: 'arch-4', bridge_contact_id: null, name: 'arch-newest', directory: '/Users/hrishikeshs/workspace/magnus', project_id: 'proj-mag', provider: 'codex', model: null, kind: 'interactive', status: 'purged', health: null, expertise: [], attention_count: 0, busy: false, created_at: '2024-06-07T00:00:00Z', purged_at: '2024-06-10T00:00:00Z' },
+    ],
+    projects: [
+      { id: 'proj-mag', name: 'magnus', directory: '/Users/hrishikeshs/workspace/magnus', agent_count: 3, active_count: 0, attention_count: 0, coord: { available: false, updated_at: null, active_work_count: 0, decision_count: 0, discovery_count: 0 } },
+      { id: 'proj-ws', name: 'workspace', directory: '/Users/hrishikeshs/workspace', agent_count: 3, active_count: 2, attention_count: 1, coord: { available: true, updated_at: null, active_work_count: 1, decision_count: 1, discovery_count: 1 } },
+    ],
+  });
+  const h = await loadApp({
+    url: 'http://localhost/#/magnus',
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: snap }),
+      '/api/magnus/reviews/rev-1': () => ({
+        status: 200,
+        body: {
+          schema_version: 1,
+          available: true,
+          id: 'rev-1',
+          rounds: [{
+            number: 2,
+            state: 'changes-requested',
+            created_at: '2024-07-03T10:10:00Z',
+            markdown: '## Summary\n- Checked layout\n- Verified contrast\n\n```js\nconst touchMin = 44;\n```',
+            findings: [{ id: 'f1', severity: 'high', title: 'Header overflow', body: '> Quote block\n\nFix `.magnus-header`.', status: 'open' }],
+          }],
+        },
+      }),
+    },
+  });
+  try {
+    await h.flush();
+    // Active sorted with attention first (alpha before zeta)
+    const activeNames = h.qsa('.magnus-section:first-child .magnus-agent-card .magnus-card-name').map((n) => n.textContent);
+    assert.deepEqual(activeNames, ['alpha', 'zeta']);
+
+    // >3 archived collapses by default and sorts newest purged_at first
+    const details = h.qs('.magnus-archived-details');
+    assert.ok(details, 'archived disclosure rendered');
+    assert.equal(details.hasAttribute('open'), false, '>3 archived collapsed by default');
+    const archivedNames = Array.from(details.querySelectorAll('.magnus-agent-card .magnus-card-name')).map((n) => n.textContent);
+    assert.equal(archivedNames[0], 'arch-newest');
+
+    // Interactive project card: tap main filters to proj-mag; tap + New preselects proj-mag
+    const magProjCard = h.qs('.magnus-project-card[data-project-id="proj-mag"]');
+    await h.click(magProjCard.querySelector('[data-action="new_in_project"]'));
+    assert.equal(h.$('magnus-create-sheet').classList.contains('hidden'), false);
+    assert.equal(h.$('magnus-create-project').value, 'proj-mag');
+    await h.click('magnus-create-close');
+
+    await h.click(magProjCard.querySelector('.magnus-project-main'));
+    assert.equal(h.$('magnus-project-filter-bar').classList.contains('hidden'), false);
+    assert.match(h.$('magnus-project-filter-bar').textContent, /Project: magnus/);
+    await h.click(h.qs('[data-action="clear_project_filter"]'));
+    assert.equal(h.$('magnus-project-filter-bar').classList.contains('hidden'), true);
+
+    // Structured review markdown renders headings, lists, blockquotes, and fenced code blocks
+    await h.click(h.qs('.magnus-review-card[data-review-id="rev-1"]'));
+    await h.flush();
+    assert.ok(h.qs('#magnus-review-body .md-heading'), 'renders markdown heading');
+    assert.equal(h.qsa('#magnus-review-body .md-list li').length, 2, 'renders markdown list items');
+    assert.ok(h.qs('#magnus-review-body .md-pre code'), 'renders fenced code block');
+    assert.ok(h.qs('#magnus-review-body .md-quote'), 'renders markdown blockquote');
+  } finally {
+    h.teardown();
+  }
+});

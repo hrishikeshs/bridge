@@ -11,8 +11,9 @@
 import {
   $, state, openModal, closeModal, boundedJSON,
   navigateToThread, navigateToList, navigateToMagnus, isValidTarget,
+  updateThreadHeader,
 } from './app.js';
-import { richText } from './textformat.js';
+import { structuredMarkdown } from './textformat.js';
 
 const SCHEMA_VERSION = 1;
 const MAX_AGENT_NAME_CHARS = 64;
@@ -106,6 +107,9 @@ const magnus = {
   /** @type {MagnusFilter} */
   filter: 'all',
   query: '',
+  /** @type {string | null} */
+  projectFilter: null,
+  archivedExpanded: false,
   reviewReqGen: 0,
   /** @type {string | null} */
   openReviewId: null,
@@ -306,45 +310,79 @@ export function closeNavDrawer() {
 export function updateNavActive() {
   const chats = $('nav-chats');
   const mag = $('nav-magnus');
+  const tabChats = $('tab-chats');
+  const tabMag = $('tab-magnus');
+  const onChats = state.view === 'list' || state.view === 'thread';
+  const onMagnus = state.view === 'magnus';
   if (chats) {
-    const onChats = state.view === 'list' || state.view === 'thread';
     chats.classList.toggle('active', onChats);
     if (onChats) chats.setAttribute('aria-current', 'page');
     else chats.removeAttribute('aria-current');
   }
   if (mag) {
-    const onMagnus = state.view === 'magnus';
     mag.classList.toggle('active', onMagnus);
     if (onMagnus) mag.setAttribute('aria-current', 'page');
     else mag.removeAttribute('aria-current');
   }
+  if (tabChats) {
+    tabChats.classList.toggle('active', onChats);
+    if (onChats) tabChats.setAttribute('aria-current', 'page');
+    else tabChats.removeAttribute('aria-current');
+  }
+  if (tabMag) {
+    tabMag.classList.toggle('active', onMagnus);
+    if (onMagnus) tabMag.setAttribute('aria-current', 'page');
+    else tabMag.removeAttribute('aria-current');
+  }
   updateDrawerBadge();
+}
+
+/** @param {string | null | undefined} contactId @returns {MagnusAgent | null} */
+export function magnusAgentForContact(contactId) {
+  if (!contactId || !magnus.snapshot.available) return null;
+  return magnus.snapshot.agents.find((a) => a.bridge_contact_id === contactId) || null;
+}
+
+/** @param {string | null | undefined} contactId */
+export function openMagnusAgentForContact(contactId) {
+  const agent = magnusAgentForContact(contactId);
+  if (agent) openAgentSheet(agent);
 }
 
 function updateDrawerBadge() {
   const badge = $('nav-magnus-badge');
+  const tabBadge = $('tab-magnus-badge');
+  const menuDot = $('menu-attn-dot');
   const meta = $('nav-magnus-meta');
   const snap = magnus.snapshot;
-  if (badge) {
+  const unreadReviews = snap.available ? snap.reviews.filter((r) => r.unread).length : 0;
+  const urgentCount = snap.available ? (snap.attention_count + unreadReviews) : 0;
+
+  const paintBadge = (el) => {
+    if (!el) return;
     if (!magnus.loaded || !snap.available) {
-      badge.classList.add('hidden');
-      badge.textContent = '';
-      badge.classList.remove('attn');
-    } else if (snap.attention_count > 0) {
-      badge.textContent = '! ' + snap.attention_count;
-      badge.classList.add('attn');
-      badge.classList.remove('hidden');
+      el.classList.add('hidden');
+      el.textContent = '';
+      el.classList.remove('attn');
+    } else if (urgentCount > 0) {
+      el.textContent = '! ' + urgentCount;
+      el.classList.add('attn');
+      el.classList.remove('hidden');
     } else {
       const activeCount = snap.agents.filter(isActiveAgent).length;
       if (activeCount > 0) {
-        badge.textContent = String(activeCount);
-        badge.classList.remove('attn', 'hidden');
+        el.textContent = String(activeCount);
+        el.classList.remove('attn', 'hidden');
       } else {
-        badge.classList.add('hidden');
-        badge.textContent = '';
+        el.classList.add('hidden');
+        el.textContent = '';
       }
     }
-  }
+  };
+  paintBadge(badge);
+  paintBadge(tabBadge);
+  if (menuDot) menuDot.classList.toggle('hidden', urgentCount === 0);
+
   if (meta) {
     if (!magnus.loaded) {
       meta.textContent = '';
@@ -472,12 +510,107 @@ function projectNameById(projectId) {
   return p ? p.name : '';
 }
 
+/** @param {string | null | undefined} iso */
+function isoMs(iso) {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** @param {MagnusAgent} a */
+function isAgentWorking(a) {
+  if (a.busy) return true;
+  if (!a.bridge_contact_id) return false;
+  if ((state.typing.get(a.bridge_contact_id) || 0) > Date.now()) return true;
+  const c = state.contacts.find((x) => x.id === a.bridge_contact_id);
+  return !!(c && c.health === 'working');
+}
+
+/** @param {MagnusAgent} a @param {MagnusAgent} b */
+function sortActiveAgents(a, b) {
+  if ((b.attention_count > 0) !== (a.attention_count > 0)) return b.attention_count > 0 ? 1 : -1;
+  const aw = isAgentWorking(a), bw = isAgentWorking(b);
+  if (aw !== bw) return bw ? 1 : -1;
+  const ar = a.status === 'running', br = b.status === 'running';
+  if (ar !== br) return br ? 1 : -1;
+  const ab = !!a.bridge_contact_id, bb = !!b.bridge_contact_id;
+  if (ab !== bb) return bb ? 1 : -1;
+  const ct = isoMs(b.created_at) - isoMs(a.created_at);
+  if (ct !== 0) return ct;
+  return (a.name || '').localeCompare(b.name || '');
+}
+
+/** @param {MagnusAgent} a @param {MagnusAgent} b */
+function sortStoppedAgents(a, b) {
+  const ae = a.status === 'errored', be = b.status === 'errored';
+  if (ae !== be) return be ? 1 : -1;
+  const ct = isoMs(b.created_at) - isoMs(a.created_at);
+  if (ct !== 0) return ct;
+  return (a.name || '').localeCompare(b.name || '');
+}
+
+/** @param {MagnusAgent} a @param {MagnusAgent} b */
+function sortArchivedAgents(a, b) {
+  const pt = isoMs(b.purged_at) - isoMs(a.purged_at);
+  if (pt !== 0) return pt;
+  const ct = isoMs(b.created_at) - isoMs(a.created_at);
+  if (ct !== 0) return ct;
+  return (a.name || '').localeCompare(b.name || '');
+}
+
+/** @param {MagnusReviewSummary} a @param {MagnusReviewSummary} b */
+function sortReviews(a, b) {
+  if (!!a.unread !== !!b.unread) return b.unread ? 1 : -1;
+  const activeRank = (s) => (s === 'running' || s === 'asking-scope') ? 2 : (s === 'failed' || s === 'changes-requested' ? 1 : 0);
+  const rd = activeRank(b.state) - activeRank(a.state);
+  if (rd !== 0) return rd;
+  const ut = isoMs(b.updated_at) - isoMs(a.updated_at);
+  if (ut !== 0) return ut;
+  return (a.title || '').localeCompare(b.title || '');
+}
+
+/** @param {MagnusProject} a @param {MagnusProject} b */
+function sortProjects(a, b) {
+  if ((b.attention_count > 0) !== (a.attention_count > 0)) return b.attention_count > 0 ? 1 : -1;
+  if (b.active_count !== a.active_count) return b.active_count - a.active_count;
+  if (b.agent_count !== a.agent_count) return b.agent_count - a.agent_count;
+  return (a.name || a.directory || '').localeCompare(b.name || b.directory || '');
+}
+
 /* ---------- Rendering ---------- */
 
 export function renderMagnus() {
   updateDrawerBadge();
   renderIntentBar();
+  if (state.view === 'thread') updateThreadHeader();
   const snap = magnus.snapshot;
+
+  if (magnus.projectFilter && snap.available &&
+      !snap.projects.some((p) => p.id === magnus.projectFilter)) {
+    magnus.projectFilter = null;
+  }
+
+  const projBar = $('magnus-project-filter-bar');
+  if (projBar) {
+    projBar.textContent = '';
+    if (snap.available && magnus.projectFilter) {
+      projBar.classList.remove('hidden');
+      const pName = projectNameById(magnus.projectFilter) || 'project';
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'magnus-chip active';
+      chip.dataset.action = 'clear_project_filter';
+      chip.textContent = `Project: ${pName} ✕`;
+      chip.setAttribute('aria-label', `Clear project filter ${pName}`);
+      chip.addEventListener('click', () => {
+        magnus.projectFilter = null;
+        renderMagnus();
+      });
+      projBar.appendChild(chip);
+    } else {
+      projBar.classList.add('hidden');
+    }
+  }
 
   const dndPill = /** @type {HTMLButtonElement | null} */ ($('magnus-dnd-pill'));
   if (dndPill) {
@@ -556,42 +689,49 @@ export function renderMagnus() {
   stateBox.textContent = '';
 
   const q = magnus.query.trim().toLowerCase();
-  const active = snap.agents.filter((a) => isActiveAgent(a) && matchesAgentQuery(q, a));
-  const stopped = snap.agents.filter((a) => isStoppedAgent(a) && matchesAgentQuery(q, a));
-  const archived = snap.agents.filter((a) => isArchivedAgent(a) && matchesAgentQuery(q, a));
-  const reviews = snap.reviews.filter((r) => matchesReviewQuery(q, r));
+  const pf = magnus.projectFilter;
+  const inProj = (pid) => !pf || pid === pf;
+  const active = snap.agents.filter((a) => isActiveAgent(a) && inProj(a.project_id) && matchesAgentQuery(q, a)).sort(sortActiveAgents);
+  const stopped = snap.agents.filter((a) => isStoppedAgent(a) && inProj(a.project_id) && matchesAgentQuery(q, a)).sort(sortStoppedAgents);
+  const archived = snap.agents.filter((a) => isArchivedAgent(a) && inProj(a.project_id) && matchesAgentQuery(q, a)).sort(sortArchivedAgents);
+  const reviews = snap.reviews.filter((r) => inProj(r.project_id) && matchesReviewQuery(q, r)).sort(sortReviews);
+  const projects = snap.projects.slice().sort(sortProjects);
 
   if (magnus.filter === 'active') {
-    renderAgentSection(content, 'Active conversations', active, q ? 'No matching active agents.' : 'No active agents.');
+    renderAgentSection(content, 'Active conversations', active, q || pf ? 'No matching active agents.' : 'No active agents.');
     return;
   }
   if (magnus.filter === 'stopped') {
-    renderAgentSection(content, 'Stopped conversations', stopped, q ? 'No matching stopped agents.' : 'No stopped agents.');
+    renderAgentSection(content, 'Stopped conversations', stopped, q || pf ? 'No matching stopped agents.' : 'No stopped agents.');
     return;
   }
   if (magnus.filter === 'archived') {
-    renderAgentSection(content, 'Archived conversations', archived, q ? 'No matching archived agents.' : 'No archived agents.');
+    renderAgentSection(content, 'Archived conversations', archived, q || pf ? 'No matching archived agents.' : 'No archived agents.');
     return;
   }
   if (magnus.filter === 'reviews') {
-    renderReviewSection(content, 'Reviews', reviews, q ? 'No matching reviews.' : 'No reviews yet.');
+    renderReviewSection(content, 'Reviews', reviews, q || pf ? 'No matching reviews.' : 'No reviews yet.');
     return;
   }
 
-  // 'all' view: scannable stacked sections mirroring *magnus*
+  // 'all' view: high-signal working sections first, Projects above Archived,
+  // and Archived collapsed by default once >3 cards accumulate.
   if (active.length) renderAgentSection(content, 'Active', active, '');
-  if (stopped.length) renderAgentSection(content, 'Stopped', stopped, '');
   if (reviews.length) renderReviewSection(content, 'Reviews', reviews, '');
-  if (archived.length) renderAgentSection(content, 'Archived', archived, '');
+  if (stopped.length) renderAgentSection(content, 'Stopped', stopped, '');
 
-  if (!q && snap.projects.length) {
-    renderProjectSection(content, snap.projects);
+  if (!q && projects.length) {
+    renderProjectSection(content, projects);
+  }
+
+  if (archived.length) {
+    renderArchivedDisclosure(content, archived, !!q || !!pf);
   }
 
   if (!content.childNodes.length) {
     const empty = document.createElement('p');
     empty.className = 'magnus-empty';
-    empty.textContent = q ? 'Nothing matches your search.' : 'No Magnus conversations yet.';
+    empty.textContent = (q || pf) ? 'Nothing matches your filter.' : 'No Magnus conversations yet.';
     content.appendChild(empty);
   }
 }
@@ -827,6 +967,41 @@ function makeReviewCard(rev) {
   return btn;
 }
 
+/** @param {HTMLElement} root @param {MagnusAgent[]} archived @param {boolean} forceOpen */
+function renderArchivedDisclosure(root, archived, forceOpen) {
+  const details = document.createElement('details');
+  details.className = 'magnus-section magnus-archived-details';
+  const shouldOpen = forceOpen || archived.length <= 3 || magnus.archivedExpanded;
+  if (shouldOpen) details.setAttribute('open', '');
+
+  const summary = document.createElement('summary');
+  summary.className = 'magnus-archived-summary';
+  const title = document.createElement('span');
+  const recent = archived.slice(0, 3).map((a) => a.name).filter(Boolean).join(', ');
+  title.textContent = (!shouldOpen && recent)
+    ? `Archived (${archived.length}) · ${recent}${archived.length > 3 ? '…' : ''}`
+    : `Archived (${archived.length})`;
+  const chev = document.createElement('span');
+  chev.className = 'magnus-archived-chevron';
+  chev.setAttribute('aria-hidden', 'true');
+  chev.textContent = '▸';
+  summary.appendChild(title);
+  summary.appendChild(chev);
+  details.appendChild(summary);
+
+  details.addEventListener('toggle', () => {
+    if (!forceOpen && archived.length > 3) {
+      magnus.archivedExpanded = details.open;
+    }
+  });
+
+  const list = document.createElement('div');
+  list.className = 'magnus-cards';
+  for (const agent of archived) list.appendChild(makeAgentCard(agent));
+  details.appendChild(list);
+  root.appendChild(details);
+}
+
 /** @param {HTMLElement} root @param {MagnusProject[]} projects */
 function renderProjectSection(root, projects) {
   const sec = document.createElement('section');
@@ -839,8 +1014,19 @@ function renderProjectSection(root, projects) {
   const list = document.createElement('div');
   list.className = 'magnus-cards';
   for (const proj of projects) {
+    const selected = magnus.projectFilter === proj.id;
     const card = document.createElement('div');
-    card.className = 'magnus-card magnus-project-card';
+    card.className = 'magnus-card magnus-project-card' + (selected ? ' active' : '');
+    card.dataset.projectId = proj.id;
+
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'magnus-project-main';
+    main.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    main.addEventListener('click', () => {
+      magnus.projectFilter = selected ? null : proj.id;
+      renderMagnus();
+    });
 
     const top = document.createElement('div');
     top.className = 'magnus-card-top';
@@ -860,7 +1046,7 @@ function renderProjectSection(root, projects) {
       attn.textContent = `! ${proj.attention_count}`;
       top.appendChild(attn);
     }
-    card.appendChild(top);
+    main.appendChild(top);
 
     const meta = document.createElement('div');
     meta.className = 'magnus-card-meta';
@@ -869,7 +1055,25 @@ function renderProjectSection(root, projects) {
       parts.push(`coord: ${proj.coord.active_work_count} active · ${proj.coord.decision_count} decisions · ${proj.coord.discovery_count} notes`);
     }
     meta.textContent = parts.filter(Boolean).join(' · ');
-    card.appendChild(meta);
+    main.appendChild(meta);
+    card.appendChild(main);
+
+    const actions = document.createElement('div');
+    actions.className = 'magnus-project-actions';
+    const newInProj = document.createElement('button');
+    newInProj.type = 'button';
+    newInProj.className = 'magnus-project-btn';
+    newInProj.dataset.action = 'new_in_project';
+    newInProj.textContent = '+ New';
+    newInProj.disabled = !!magnus.inflightIntent;
+    newInProj.setAttribute('aria-label', `New agent in ${proj.name || shortDir(proj.directory)}`);
+    newInProj.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCreateSheet(proj.id);
+    });
+    actions.appendChild(newInProj);
+    card.appendChild(actions);
+
     list.appendChild(card);
   }
   sec.appendChild(list);
@@ -930,7 +1134,8 @@ function openAgentSheet(agent) {
   }
 
   const canChat = !!(agent.bridge_contact_id && isValidTarget(agent.bridge_contact_id));
-  if (canChat && agent.bridge_contact_id) {
+  const alreadyInThread = state.view === 'thread' && state.selected === agent.bridge_contact_id;
+  if (canChat && agent.bridge_contact_id && !alreadyInThread) {
     const chatBtn = document.createElement('button');
     chatBtn.type = 'button';
     chatBtn.className = 'magnus-primary-btn';
@@ -1442,7 +1647,8 @@ function setCreateProvider(prov) {
   });
 }
 
-function openCreateSheet() {
+/** @param {string | Event} [preferredProjectId] */
+function openCreateSheet(preferredProjectId) {
   const sheet = $('magnus-create-sheet');
   const select = /** @type {HTMLSelectElement | null} */ ($('magnus-create-project'));
   const nameIn = /** @type {HTMLInputElement | null} */ ($('magnus-create-name'));
@@ -1452,11 +1658,16 @@ function openCreateSheet() {
   if (!sheet || !select || !nameIn || !taskIn || !errEl || !submitBtn) return;
 
   select.textContent = '';
-  for (const proj of magnus.snapshot.projects) {
+  const sortedProjs = magnus.snapshot.projects.slice().sort(sortProjects);
+  for (const proj of sortedProjs) {
     const opt = document.createElement('option');
     opt.value = proj.id;
     opt.textContent = proj.name ? `${proj.name} (${shortDir(proj.directory)})` : shortDir(proj.directory);
     select.appendChild(opt);
+  }
+  const wantId = typeof preferredProjectId === 'string' ? preferredProjectId : magnus.projectFilter;
+  if (wantId && sortedProjs.some((p) => p.id === wantId)) {
+    select.value = wantId;
   }
   nameIn.value = '';
   taskIn.value = '';
@@ -1669,7 +1880,7 @@ async function loadReviewDetail(reviewId, roundNum, gen) {
       if (f.body) {
         const fb = document.createElement('div');
         fb.className = 'magnus-finding-body';
-        fb.appendChild(richText(f.body));
+        fb.appendChild(structuredMarkdown(f.body));
         card.appendChild(fb);
       }
       list.appendChild(card);
@@ -1684,7 +1895,7 @@ async function loadReviewDetail(reviewId, roundNum, gen) {
     body.appendChild(lbl);
     const md = document.createElement('div');
     md.className = 'magnus-review-md';
-    md.appendChild(richText(activeRound.markdown));
+    md.appendChild(structuredMarkdown(activeRound.markdown));
     body.appendChild(md);
   }
 }
@@ -1726,13 +1937,25 @@ document.getElementById('nav-magnus')?.addEventListener('click', () => {
   navigateToMagnus();
 });
 
+document.getElementById('tab-chats')?.addEventListener('click', () => {
+  navigateToList();
+});
+
+document.getElementById('tab-magnus')?.addEventListener('click', () => {
+  navigateToMagnus();
+});
+
+document.getElementById('thread-magnus-btn')?.addEventListener('click', () => {
+  openMagnusAgentForContact(state.selected);
+});
+
 document.getElementById('nav-settings')?.addEventListener('click', () => {
   closeNavDrawer();
   document.getElementById('settings-btn')?.click();
 });
 
 document.getElementById('magnus-refresh')?.addEventListener('click', () => { void refreshMagnus(); });
-document.getElementById('magnus-new-btn')?.addEventListener('click', openCreateSheet);
+document.getElementById('magnus-new-btn')?.addEventListener('click', () => openCreateSheet());
 document.getElementById('magnus-dnd-pill')?.addEventListener('click', () => { void handleToggleDnd(); });
 document.getElementById('magnus-create-close')?.addEventListener('click', closeCreateSheet);
 document.getElementById('magnus-create-backdrop')?.addEventListener('click', closeCreateSheet);

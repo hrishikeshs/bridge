@@ -553,7 +553,8 @@ header {
   white-space: nowrap;
 }
 
-/* live terminal peek + interrupt — quiet header controls */
+/* live terminal peek + magnus inspector + interrupt — quiet header controls */
+#thread-magnus-btn,
 #term-btn,
 #stop-btn {
   flex: none;
@@ -566,6 +567,8 @@ header {
   height: 44px;
   padding: 4px 6px;
 }
+#thread-magnus-btn { font-size: 17px; }
+#thread-magnus-btn:active { color: var(--accent); }
 #term-btn {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 14px;
@@ -1651,9 +1654,10 @@ footer {
    waking tap only dismisses (app.js swallows it too). Only the list view is
    ever dimmed — a thread is display:none here, and the shared conn/push banners
    sit outside #list-view so an alert still shows over the scene. */
-:root.screensaver #list-view { opacity: 0; pointer-events: none; }
+:root.screensaver #list-view,
+:root.screensaver #bottom-tabs { opacity: 0; pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
-  #list-view { transition: opacity 1.1s ease; }
+  #list-view, #bottom-tabs { transition: opacity 1.1s ease; }
 }
 /* While the screensaver is up there are no rows to keep legible — the veil's
    one job is vacant — so it thins and the photo's real colours surface for the
@@ -1869,6 +1873,7 @@ footer {
 /* ---- hamburger menu & slide-over navigation drawer ---- */
 
 .menu-btn {
+  position: relative;
   flex: none;
   width: 44px;
   height: 44px;
@@ -1882,6 +1887,16 @@ footer {
   -webkit-tap-highlight-color: transparent;
 }
 .menu-btn:active { color: var(--accent); }
+.menu-attn-dot {
+  position: absolute;
+  top: 9px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--attn);
+  border: 1.5px solid var(--header-bg);
+}
 
 .drawer {
   position: fixed;
@@ -1991,31 +2006,33 @@ footer {
 .magnus-new-btn {
   flex: none;
   margin-left: auto;
-  min-height: 36px;
-  padding: 5px 12px;
+  min-height: 44px;
+  padding: 8px 14px;
   border: none;
   border-radius: 999px;
   background: var(--out-grad);
   color: var(--out-ink);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   -webkit-tap-highlight-color: transparent;
 }
 .magnus-new-btn:disabled { opacity: 0.45; }
 .magnus-header .dot { margin-left: 0; }
 .magnus-pill {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.3px;
-  padding: 4px 9px;
+  padding: 5px 10px;
   border-radius: 999px;
   border: 1px solid transparent;
 }
 .magnus-pill-dnd {
-  background: transparent;
+  flex: none;
+  background: var(--surface);
   border-color: var(--hairline);
-  color: var(--header-dim);
-  min-height: 32px;
+  color: var(--dim);
+  min-height: 44px;
+  padding: 8px 13px;
 }
 .magnus-pill-dnd.active {
   background: var(--accent);
@@ -2036,10 +2053,16 @@ footer {
   flex-direction: column;
   gap: 8px;
 }
+.magnus-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 #magnus-search {
-  width: 100%;
-  min-height: 40px;
-  padding: 8px 12px;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 9px 12px;
   font-size: 15px;
   color: var(--ink);
   background: var(--surface);
@@ -2048,6 +2071,11 @@ footer {
   outline: none;
 }
 #magnus-search:focus { border-color: var(--accent); }
+.magnus-project-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .magnus-filters {
   display: flex;
   gap: 6px;
@@ -2057,8 +2085,8 @@ footer {
 }
 .magnus-chip {
   flex: none;
-  min-height: 36px;
-  padding: 6px 12px;
+  min-height: 44px;
+  padding: 8px 14px;
   border-radius: 999px;
   border: 1px solid var(--hairline);
   background: var(--surface);
@@ -2148,10 +2176,51 @@ footer {
   font-size: 16px;
 }
 .magnus-card-info:active { background: var(--in-bg); color: var(--accent); }
-.magnus-review-card,
-.magnus-project-card {
+.magnus-review-card {
   padding: 11px 12px;
 }
+.magnus-project-card {
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  padding: 0;
+}
+.magnus-project-card.active {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.magnus-project-main {
+  flex: 1;
+  min-width: 0;
+  padding: 11px 10px 11px 12px;
+  background: none;
+  border: none;
+  color: inherit;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+.magnus-project-main:active { background: var(--in-bg); }
+.magnus-project-actions {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  border-left: 1px solid var(--hairline);
+}
+.magnus-project-btn {
+  min-width: 48px;
+  min-height: 44px;
+  padding: 0 12px;
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+.magnus-project-btn + .magnus-project-btn {
+  border-left: 1px solid var(--hairline);
+}
+.magnus-project-btn:active { background: var(--in-bg); }
 .magnus-review-card.unread { border-left: 3px solid var(--attn); }
 .magnus-review-card:active { background: var(--in-bg); }
 .magnus-card-top {
@@ -2258,6 +2327,7 @@ footer {
 .magnus-kv dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .magnus-primary-btn {
   width: 100%;
+  min-height: 44px;
   margin-top: 14px;
   padding: 12px 14px;
   border: none;
@@ -2349,22 +2419,23 @@ footer {
 .magnus-intent-msg { flex: 1; overflow-wrap: anywhere; }
 .magnus-intent-open {
   flex: none;
-  padding: 4px 10px;
+  min-height: 44px;
+  padding: 8px 13px;
   border-radius: 999px;
   border: 1px solid currentColor;
   background: transparent;
   color: inherit;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 .magnus-intent-dismiss {
   flex: none;
-  min-width: 32px;
-  min-height: 32px;
+  min-width: 44px;
+  min-height: 44px;
   border: none;
   background: none;
   color: inherit;
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .magnus-create-form {
@@ -2380,8 +2451,8 @@ footer {
 }
 .magnus-input {
   width: 100%;
-  min-height: 42px;
-  padding: 9px 12px;
+  min-height: 44px;
+  padding: 10px 12px;
   font-size: 15px;
   font-family: inherit;
   color: var(--ink);
@@ -2435,3 +2506,147 @@ footer {
 .magnus-primary-btn:disabled,
 .magnus-secondary-btn:disabled,
 .magnus-danger-btn:disabled { opacity: 0.45; }
+
+/* ---- Collapsible Archived section & Structured Markdown Reader ---- */
+
+.magnus-archived-details {
+  border-radius: 14px;
+}
+.magnus-archived-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--dim);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.magnus-archived-summary::-webkit-details-marker { display: none; }
+.magnus-archived-summary:active { background: var(--in-bg); }
+.magnus-archived-chevron {
+  font-size: 13px;
+  transition: transform 150ms ease;
+}
+.magnus-archived-details[open] .magnus-archived-chevron {
+  transform: rotate(90deg);
+}
+
+.md-doc {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.48;
+  color: var(--ink);
+}
+.md-heading {
+  font-weight: 700;
+  color: var(--ink);
+  margin-top: 4px;
+}
+.md-h1, .md-h2 { font-size: 15.5px; }
+.md-h3, .md-h4 { font-size: 14.5px; }
+.md-para { margin: 0; white-space: pre-wrap; }
+.md-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.md-pre {
+  margin: 2px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  font: 12.5px/1.45 ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+.md-quote {
+  margin: 0;
+  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--dim);
+  background: var(--ground);
+  border-radius: 6px;
+}
+
+/* ---- Bottom Thumb-Zone Primary Switcher (Chats | Magnus) ---- */
+
+.bottom-tabs {
+  position: relative;
+  z-index: 10;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px calc(env(safe-area-inset-bottom) + 6px);
+  background: var(--surface);
+  border-top: 1px solid var(--hairline);
+}
+:root[data-wallpaper="airy"][data-view="list"] .bottom-tabs,
+:root[data-wallpaper="whisper"][data-view="list"] .bottom-tabs {
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+:root[data-view="thread"] .bottom-tabs {
+  display: none;
+}
+.bottom-tab {
+  flex: 1;
+  min-height: 46px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 14.5px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+.bottom-tab.active {
+  background: var(--in-bg);
+  color: var(--accent);
+  border-color: var(--hairline);
+}
+.bottom-tab:active { background: var(--pill-bg); }
+.bottom-tab-icon { font-size: 16px; line-height: 1; }
+.bottom-tab-badge {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bottom-tab-badge.unread {
+  background: var(--badge-bg);
+  color: var(--badge-ink);
+}
+.bottom-tab-badge.attn {
+  background: var(--attn);
+  color: var(--out-ink);
+}
