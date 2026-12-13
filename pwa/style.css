@@ -1982,25 +1982,47 @@ footer {
   flex: none;
   width: 44px;
   height: 44px;
-  margin-left: auto;
   background: none;
   border: none;
   color: var(--header-dim);
   font-size: 19px;
 }
 #magnus-refresh:disabled { opacity: 0.4; }
+.magnus-new-btn {
+  flex: none;
+  margin-left: auto;
+  min-height: 36px;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--out-grad);
+  color: var(--out-ink);
+  font-size: 13px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+.magnus-new-btn:disabled { opacity: 0.45; }
 .magnus-header .dot { margin-left: 0; }
 .magnus-pill {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.3px;
-  padding: 3px 8px;
+  padding: 4px 9px;
   border-radius: 999px;
+  border: 1px solid transparent;
 }
 .magnus-pill-dnd {
-  background: var(--pill-bg);
-  color: var(--dim);
+  background: transparent;
+  border-color: var(--hairline);
+  color: var(--header-dim);
+  min-height: 32px;
 }
+.magnus-pill-dnd.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--out-ink);
+}
+.magnus-pill-dnd:disabled { opacity: 0.45; }
 .magnus-pill-attn {
   background: var(--attn);
   color: var(--out-ink);
@@ -2294,3 +2316,122 @@ footer {
   background: var(--attn);
   color: var(--out-ink);
 }
+
+/* ---- Phase 2 intent bar, create agent form, and agent lifecycle actions ---- */
+
+.magnus-intent-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--ink);
+}
+.magnus-intent-bar.intent-pending {
+  background: var(--in-bg);
+  color: var(--in-ink);
+}
+.magnus-intent-bar.intent-ok {
+  background: var(--surface);
+  color: var(--resolved);
+}
+.magnus-intent-bar.intent-warn {
+  background: var(--attn);
+  color: var(--out-ink);
+}
+.magnus-intent-bar.intent-error {
+  background: var(--danger);
+  color: var(--out-ink);
+}
+.magnus-intent-msg { flex: 1; overflow-wrap: anywhere; }
+.magnus-intent-open {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+.magnus-intent-dismiss {
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: 15px;
+}
+
+.magnus-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+.magnus-provider-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.magnus-input {
+  width: 100%;
+  min-height: 42px;
+  padding: 9px 12px;
+  font-size: 15px;
+  font-family: inherit;
+  color: var(--ink);
+  background: var(--ground);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.magnus-textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+.magnus-form-error {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.magnus-agent-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.magnus-archive-wrap {
+  display: flex;
+  gap: 8px;
+}
+.magnus-archive-wrap > button { flex: 1; }
+.magnus-secondary-btn,
+.magnus-danger-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--ground);
+}
+.magnus-secondary-btn {
+  border: 1px solid var(--hairline);
+  color: var(--ink);
+}
+.magnus-danger-btn {
+  border: 1px solid var(--danger);
+  color: var(--danger);
+}
+.magnus-danger-btn.solid {
+  background: var(--danger);
+  color: var(--out-ink);
+}
+.magnus-primary-btn:disabled,
+.magnus-secondary-btn:disabled,
+.magnus-danger-btn:disabled { opacity: 0.45; }

@@ -133,8 +133,9 @@
       <header class="magnus-header">
         <button id="magnus-menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰</button>
         <span id="magnus-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">Magnus</span>
-        <span id="magnus-dnd-pill" class="magnus-pill magnus-pill-dnd hidden" role="status">DND</span>
+        <button id="magnus-dnd-pill" type="button" class="magnus-pill magnus-pill-dnd hidden" aria-pressed="false" title="Toggle Do Not Disturb">DND</button>
         <span id="magnus-attn-pill" class="magnus-pill magnus-pill-attn hidden" role="status"></span>
+        <button id="magnus-new-btn" type="button" class="magnus-new-btn hidden" aria-label="New Magnus agent">+ New</button>
         <button id="magnus-refresh" title="Refresh Magnus" aria-label="Refresh Magnus">↻</button>
         <span id="conn-dot3" class="dot" role="img" aria-label="Disconnected"></span>
       </header>
@@ -149,6 +150,7 @@
           <button class="magnus-chip" data-filter="reviews" role="tab" aria-selected="false">Reviews</button>
         </div>
       </div>
+      <div id="magnus-intent-bar" class="magnus-intent-bar hidden" role="status" aria-live="polite"></div>
       <div id="magnus-body" class="magnus-body">
         <div id="magnus-state" class="magnus-state hidden" role="status" aria-live="polite"></div>
         <div id="magnus-content"></div>
@@ -183,8 +185,39 @@
       </nav>
     </div>
 
-    <!-- MAGNUS AGENT DETAIL — read-only inspection sheet for any Magnus
-         conversation (stopped, archived, unbridged, or quick details). -->
+    <!-- MAGNUS CREATE AGENT — start a new agent with a selected provider in
+         an allowlisted Magnus project (POST /api/magnus/intents create_agent). -->
+    <div id="magnus-create-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="magnus-create-title">
+      <div class="sheet-backdrop" id="magnus-create-backdrop"></div>
+      <div class="sheet-panel magnus-detail-panel">
+        <div class="sheet-grip"></div>
+        <div class="sheet-header">
+          <span class="sheet-title" id="magnus-create-title">New agent</span>
+          <button id="magnus-create-close" class="magnus-sheet-close" type="button">Cancel</button>
+        </div>
+        <form id="magnus-create-form" class="magnus-create-form">
+          <div class="sheet-label">Provider</div>
+          <div id="magnus-create-providers" class="magnus-provider-group" role="radiogroup" aria-label="Provider">
+            <button type="button" class="magnus-chip active" data-provider="claude" role="radio" aria-checked="true">Claude</button>
+            <button type="button" class="magnus-chip" data-provider="codex" role="radio" aria-checked="false">Codex</button>
+            <button type="button" class="magnus-chip" data-provider="agy" role="radio" aria-checked="false">Antigravity</button>
+          </div>
+          <label class="sheet-label" for="magnus-create-project">Project</label>
+          <select id="magnus-create-project" class="magnus-input" required></select>
+          <label class="sheet-label" for="magnus-create-name">Name (optional)</label>
+          <input id="magnus-create-name" class="magnus-input" type="text" maxlength="64"
+                 placeholder="Auto-generated (letters, digits, hyphens)" autocomplete="off">
+          <label class="sheet-label" for="magnus-create-task">Initial task (optional)</label>
+          <textarea id="magnus-create-task" class="magnus-input magnus-textarea" rows="3"
+                    placeholder="What should this agent start on?"></textarea>
+          <p id="magnus-create-error" class="magnus-form-error hidden" role="alert"></p>
+          <button id="magnus-create-submit" type="submit" class="magnus-primary-btn">Start agent</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- MAGNUS AGENT DETAIL — inspection & safe lifecycle actions for any
+         Magnus conversation. -->
     <div id="magnus-agent-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="magnus-agent-title">
       <div class="sheet-backdrop" id="magnus-agent-backdrop"></div>
       <div class="sheet-panel magnus-detail-panel">

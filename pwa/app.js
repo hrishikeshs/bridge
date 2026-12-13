@@ -54,9 +54,10 @@ import './settings.js';
 // The conversation list (roster view). The spine calls renderList (every
 // roster/status change) and updateUnreadTotals (the feed clears unread).
 import { renderList, updateUnreadTotals } from './list.js';
-// Mobile Magnus: hamburger drawer, #/magnus roster, and review findings reader.
+// Mobile Magnus: hamburger drawer, #/magnus roster, review reader, and Phase 2 intents.
 import {
-  refreshMagnus, handleMagnusSSE, closeMagnusSheets, updateNavActive, renderMagnus,
+  refreshMagnus, handleMagnusSSE, handleMagnusIntentSSE, rehydratePendingIntents,
+  closeMagnusSheets, updateNavActive, renderMagnus,
 } from './magnus.js';
 // settings.js imports renderList from this core (its toggleFocus re-renders the
 // list); re-export the binding so that import resolves here — keeping renderList
@@ -598,12 +599,17 @@ function connectEvents() {
     state.lastContact = Date.now();
     handleMagnusSSE(/** @type {MessageEvent} */ (ev).data);
   });
+  source.addEventListener('magnus_intent', (ev) => {
+    state.lastContact = Date.now();
+    handleMagnusIntentSSE(/** @type {MessageEvent} */ (ev).data);
+  });
   source.onopen = () => {
     reconnectDelay = 1000;   // healthy link — reset the backoff
     state.lastContact = Date.now();
     setConnected(true);
     refreshStatus();         // roster may have changed while we were away
     if (state.view === 'magnus') void refreshMagnus();
+    void rehydratePendingIntents();
     flushOutbox();           // drain anything queued during the outage
   };
   // Drive reconnection ourselves (capped backoff) rather than leaning on the

@@ -15,8 +15,84 @@ import {
 import { richText } from './textformat.js';
 
 const SCHEMA_VERSION = 1;
+const MAX_AGENT_NAME_CHARS = 64;
+const SAFE_AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+const MAX_INITIAL_TASK_BYTES = 8192;
+const INTENT_TIMEOUT_MS = 10000;
+const STORAGE_INFLIGHT_INTENT = 'magnusInflightIntent';
+const STORAGE_PENDING_INTENTS = 'magnusPendingIntents';
 
 /** @typedef {'all' | 'active' | 'stopped' | 'archived' | 'reviews'} MagnusFilter */
+/** @typedef {'claude' | 'codex' | 'agy'} MagnusProvider */
+/** @typedef {{ schema_version: number, client_id: string, action: MagnusIntentAction, args: Record<string, any> }} StoredOutboundIntent */
+
+/** @returns {StoredOutboundIntent | null} */
+function loadStoredInflightIntent() {
+  try {
+    const raw = localStorage.getItem(STORAGE_INFLIGHT_INTENT);
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    if (!v || typeof v !== 'object' || v.schema_version !== SCHEMA_VERSION ||
+        typeof v.client_id !== 'string' || !v.client_id ||
+        typeof v.action !== 'string' || !v.action ||
+        !v.args || typeof v.args !== 'object' || Array.isArray(v.args)) {
+      localStorage.removeItem(STORAGE_INFLIGHT_INTENT);
+      return null;
+    }
+    return v;
+  } catch (_) {
+    try { localStorage.removeItem(STORAGE_INFLIGHT_INTENT); } catch (_) { /* unavailable */ }
+    return null;
+  }
+}
+
+/** @param {StoredOutboundIntent | null} payload @returns {boolean} */
+function saveStoredInflightIntent(payload) {
+  try {
+    if (!payload) localStorage.removeItem(STORAGE_INFLIGHT_INTENT);
+    else localStorage.setItem(STORAGE_INFLIGHT_INTENT, JSON.stringify(payload));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** @returns {Map<string, MagnusIntentReceipt>} */
+function loadStoredPendingIntents() {
+  /** @type {Map<string, MagnusIntentReceipt>} */
+  const map = new Map();
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_INTENTS);
+    if (!raw) return map;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) {
+      localStorage.removeItem(STORAGE_PENDING_INTENTS);
+      return map;
+    }
+    for (const item of arr) {
+      const r = normalizeReceipt(item);
+      if (r && !isTerminalIntentStatus(r.status)) map.set(r.intent_id, r);
+    }
+  } catch (_) {
+    try { localStorage.removeItem(STORAGE_PENDING_INTENTS); } catch (_) { /* unavailable */ }
+  }
+  return map;
+}
+
+/** @param {Map<string, MagnusIntentReceipt>} map */
+function saveStoredPendingIntents(map) {
+  try {
+    const list = Array.from(map.values()).filter((r) => !isTerminalIntentStatus(r.status));
+    if (!list.length) localStorage.removeItem(STORAGE_PENDING_INTENTS);
+    else localStorage.setItem(STORAGE_PENDING_INTENTS, JSON.stringify(list));
+  } catch (_) { /* unavailable */ }
+}
+
+const initialInflight = loadStoredInflightIntent();
+const initialPending = loadStoredPendingIntents();
+const initialActiveReceipt = initialPending.size
+  ? Array.from(initialPending.values())[initialPending.size - 1]
+  : null;
 
 const magnus = {
   loaded: false,
@@ -33,6 +109,19 @@ const magnus = {
   reviewReqGen: 0,
   /** @type {string | null} */
   openReviewId: null,
+  /** @type {MagnusProvider} */
+  createProvider: 'claude',
+  createSubmitting: false,
+  dndSubmitting: false,
+  recoveringInflight: false,
+  /** @type {StoredOutboundIntent | null} */
+  inflightIntent: initialInflight,
+  /** @type {MagnusIntentReceipt | null} */
+  activeIntent: initialActiveReceipt,
+  /** @type {string | null} */
+  intentErrorText: null,
+  /** @type {Map<string, MagnusIntentReceipt>} */
+  pendingIntents: initialPending,
 };
 
 /** @param {MagnusUnavailableReason | null} reason @returns {MagnusSnapshot} */
@@ -179,6 +268,9 @@ export async function refreshMagnus() {
       return;
     }
     applySnapshot(res.data);
+    if (magnus.snapshot.available && (magnus.inflightIntent || magnus.pendingIntents.size)) {
+      void rehydratePendingIntents();
+    }
   } finally {
     magnus.loading = false;
     if (btn) btn.disabled = false;
@@ -384,10 +476,24 @@ function projectNameById(projectId) {
 
 export function renderMagnus() {
   updateDrawerBadge();
+  renderIntentBar();
   const snap = magnus.snapshot;
 
-  const dndPill = $('magnus-dnd-pill');
-  if (dndPill) dndPill.classList.toggle('hidden', !snap.available || !snap.dnd);
+  const dndPill = /** @type {HTMLButtonElement | null} */ ($('magnus-dnd-pill'));
+  if (dndPill) {
+    dndPill.classList.toggle('hidden', !snap.available);
+    dndPill.classList.toggle('active', snap.available && !!snap.dnd);
+    dndPill.setAttribute('aria-pressed', snap.available && snap.dnd ? 'true' : 'false');
+    dndPill.textContent = snap.dnd ? 'DND on' : 'DND';
+    dndPill.disabled = magnus.dndSubmitting || !!magnus.inflightIntent;
+  }
+
+  const newBtn = /** @type {HTMLButtonElement | null} */ ($('magnus-new-btn'));
+  if (newBtn) {
+    const canCreate = snap.available && snap.projects.length > 0 && !magnus.inflightIntent;
+    newBtn.classList.toggle('hidden', !snap.available);
+    newBtn.disabled = !canCreate;
+  }
 
   const attnPill = $('magnus-attn-pill');
   if (attnPill) {
@@ -835,16 +941,606 @@ function openAgentSheet(agent) {
       navigateToThread(targetId);
     });
     body.appendChild(chatBtn);
-  } else {
+  }
+
+  // Phase 2 safe allowlisted lifecycle actions.
+  if (magnus.snapshot.available) {
+    const actions = document.createElement('div');
+    actions.className = 'magnus-agent-actions';
+
+    if (agent.status === 'purged') {
+      if (agent.kind === 'headless') {
+        const note = document.createElement('p');
+        note.className = 'magnus-detail-note';
+        note.textContent = 'Archived headless task — cannot be resurrected interactively.';
+        body.appendChild(note);
+      } else {
+        const resBtn = document.createElement('button');
+        resBtn.type = 'button';
+        resBtn.className = 'magnus-primary-btn';
+        resBtn.dataset.action = 'resurrect_agent';
+        resBtn.textContent = 'Resurrect agent';
+        resBtn.addEventListener('click', () => {
+          resBtn.disabled = true;
+          void runAgentIntent('resurrect_agent', { agent_id: agent.id }, () => {
+            closeModal(sheet);
+          }, () => { resBtn.disabled = false; });
+        });
+        actions.appendChild(resBtn);
+      }
+    } else {
+      // magnus-process-suspend/resume only support Claude (vterm); external
+      // providers (codex, agy) explicitly reject suspend/resume.
+      if (agent.provider === 'claude' && agent.status === 'running') {
+        const suspBtn = document.createElement('button');
+        suspBtn.type = 'button';
+        suspBtn.className = 'magnus-secondary-btn';
+        suspBtn.dataset.action = 'suspend_agent';
+        suspBtn.textContent = 'Suspend';
+        suspBtn.addEventListener('click', () => {
+          suspBtn.disabled = true;
+          void runAgentIntent('suspend_agent', { agent_id: agent.id }, () => {
+            closeModal(sheet);
+          }, () => { suspBtn.disabled = false; });
+        });
+        actions.appendChild(suspBtn);
+      } else if (agent.provider === 'claude' && agent.status === 'suspended') {
+        const resumeBtn = document.createElement('button');
+        resumeBtn.type = 'button';
+        resumeBtn.className = 'magnus-secondary-btn';
+        resumeBtn.dataset.action = 'resume_agent';
+        resumeBtn.textContent = 'Resume';
+        resumeBtn.addEventListener('click', () => {
+          resumeBtn.disabled = true;
+          void runAgentIntent('resume_agent', { agent_id: agent.id }, () => {
+            closeModal(sheet);
+          }, () => { resumeBtn.disabled = false; });
+        });
+        actions.appendChild(resumeBtn);
+      }
+
+      // Archive requires a 2-tap inline confirmation so a stray thumb tap
+      // never stops a live agent.
+      const archWrap = document.createElement('div');
+      archWrap.className = 'magnus-archive-wrap';
+      const archBtn = document.createElement('button');
+      archBtn.type = 'button';
+      archBtn.className = 'magnus-danger-btn';
+      archBtn.dataset.action = 'archive_agent';
+      archBtn.textContent = 'Archive…';
+      archBtn.addEventListener('click', () => {
+        archWrap.textContent = '';
+        const confirmBtn = document.createElement('button');
+        confirmBtn.type = 'button';
+        confirmBtn.className = 'magnus-danger-btn solid';
+        confirmBtn.dataset.action = 'confirm_archive';
+        confirmBtn.textContent = `Confirm archive ${agent.name}`;
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'magnus-secondary-btn';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.addEventListener('click', () => {
+          archWrap.textContent = '';
+          archWrap.appendChild(archBtn);
+        });
+        confirmBtn.addEventListener('click', () => {
+          confirmBtn.disabled = true;
+          cancelBtn.disabled = true;
+          void runAgentIntent('archive_agent', { agent_id: agent.id }, () => {
+            closeModal(sheet);
+          }, () => {
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+          });
+        });
+        archWrap.appendChild(confirmBtn);
+        archWrap.appendChild(cancelBtn);
+      });
+      archWrap.appendChild(archBtn);
+      actions.appendChild(archWrap);
+    }
+
+    if (actions.childNodes.length) body.appendChild(actions);
+  } else if (!canChat) {
     const note = document.createElement('p');
     note.className = 'magnus-detail-note';
     note.textContent = agent.status === 'purged'
-      ? 'Archived conversation (read-only in Phase 1). Resurrect & lifecycle actions arrive in Phase 2.'
+      ? 'Archived conversation (Magnus offline).'
       : 'Not currently bridged to a live chat thread.';
     body.appendChild(note);
   }
 
   openModal(sheet, $('magnus-agent-close'));
+}
+
+/* ---------- Phase 2 Intents, Receipts, and Create Agent Sheet ---------- */
+
+/** @returns {string} */
+function newClientId() {
+  const raw = (window.crypto && typeof window.crypto.randomUUID === 'function')
+    ? window.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return ('intent-' + raw.replace(/[^A-Za-z0-9_.-]/g, '')).slice(0, 128);
+}
+
+/** @param {string} status */
+function isTerminalIntentStatus(status) {
+  return status === 'applied' || status === 'rejected' ||
+    status === 'indeterminate' || status === 'expired';
+}
+
+/** @param {string} action */
+function intentActionLabel(action) {
+  switch (action) {
+    case 'create_agent': return 'Create agent';
+    case 'archive_agent': return 'Archive agent';
+    case 'resurrect_agent': return 'Resurrect agent';
+    case 'suspend_agent': return 'Suspend agent';
+    case 'resume_agent': return 'Resume agent';
+    case 'toggle_dnd': return 'Toggle DND';
+    default: return action || 'Action';
+  }
+}
+
+/** @param {any} raw @returns {MagnusIntentReceipt | null} */
+function normalizeReceipt(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = (raw.receipt && typeof raw.receipt === 'object') ? raw.receipt : raw;
+  if (typeof obj.intent_id !== 'string' || typeof obj.status !== 'string') return null;
+  return {
+    intent_id: obj.intent_id,
+    client_id: typeof obj.client_id === 'string' ? obj.client_id : '',
+    action: typeof obj.action === 'string' ? obj.action : '',
+    status: /** @type {MagnusIntentStatus} */ (obj.status),
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : null,
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : null,
+    agent_id: typeof obj.agent_id === 'string' ? obj.agent_id : null,
+    error: typeof obj.error === 'string' ? obj.error : null,
+  };
+}
+
+/** @param {MagnusIntentReceipt} receipt */
+function recordReceipt(receipt) {
+  const prev = magnus.pendingIntents.get(receipt.intent_id);
+  const wasTerminal = prev ? isTerminalIntentStatus(prev.status) : false;
+  if (magnus.inflightIntent && magnus.inflightIntent.client_id === receipt.client_id) {
+    magnus.inflightIntent = null;
+    saveStoredInflightIntent(null);
+  }
+  if (isTerminalIntentStatus(receipt.status)) {
+    magnus.pendingIntents.delete(receipt.intent_id);
+  } else {
+    magnus.pendingIntents.set(receipt.intent_id, receipt);
+  }
+  saveStoredPendingIntents(magnus.pendingIntents);
+  magnus.activeIntent = receipt;
+  magnus.intentErrorText = null;
+  renderMagnus();
+  if (!wasTerminal && receipt.status === 'applied') {
+    void refreshMagnus();
+  }
+}
+
+/** Handle named 'magnus_intent' SSE frame. @param {string} rawData */
+export function handleMagnusIntentSSE(rawData) {
+  let parsed;
+  try { parsed = JSON.parse(rawData); } catch (_) { return; }
+  const receipt = normalizeReceipt(parsed);
+  if (!receipt) return;
+  recordReceipt(receipt);
+}
+
+/**
+ * Recover any persisted ambiguous outbound intent (re-sending the exact same
+ * client_id + body so Bridge idempotency deduplicates safely) and rehydrate
+ * non-terminal receipts via GET /api/magnus/intents/:id.
+ */
+export async function rehydratePendingIntents() {
+  if (magnus.inflightIntent && !magnus.recoveringInflight) {
+    magnus.recoveringInflight = true;
+    renderIntentBar();
+    try {
+      await sendStoredIntent(magnus.inflightIntent);
+    } finally {
+      magnus.recoveringInflight = false;
+      renderMagnus();
+    }
+  }
+  const ids = Array.from(magnus.pendingIntents.keys());
+  for (const id of ids) {
+    const res = await boundedJSON('/api/magnus/intents/' + encodeURIComponent(id));
+    if (!res || !res.response) continue;
+    if (res.response.status === 404) {
+      magnus.pendingIntents.delete(id);
+      saveStoredPendingIntents(magnus.pendingIntents);
+      if (magnus.activeIntent && magnus.activeIntent.intent_id === id) {
+        magnus.activeIntent = null;
+      }
+      renderIntentBar();
+      continue;
+    }
+    if (!res.response.ok || !res.data) continue;
+    const receipt = normalizeReceipt(res.data);
+    if (receipt) recordReceipt(receipt);
+  }
+}
+
+/**
+ * Clear durable inflight state ONLY on a parseable, allowlisted Bridge
+ * application error known to reject before persistence. Unstructured, HTML,
+ * null, or proxy 4xx/5xx responses (e.g. a tailnet/proxy 503 after origin
+ * acceptance) remain ambiguous so recovery reuses the exact client_id.
+ * @param {number} status
+ * @param {any} data
+ */
+function isDefinitiveNonPersistingRejection(status, data) {
+  if (!data || typeof data !== 'object' || typeof data.error !== 'string') return false;
+  const code = data.error;
+  switch (status) {
+    case 400: return code === 'bad-request' || code === 'bad-body';
+    case 401: return code === 'unauthorized' || code === 'unpaired';
+    case 403: return code === 'forbidden';
+    case 409: return code === 'client-id-conflict' || code === 'invalid-intent';
+    case 413: return code === 'too-large';
+    case 429: return code === 'rate-limited';
+    case 503: return code === 'magnus-unavailable' || code === 'intent-capacity';
+    default: return false;
+  }
+}
+
+/**
+ * Send one already-persisted outbound intent payload. Never mints a new
+ * client_id. Clears durable inflight state ONLY on a 2xx receipt or a
+ * definitive non-persisting Bridge JSON rejection; ambiguous failures keep the
+ * exact payload persisted for safe idempotent recovery.
+ * @param {StoredOutboundIntent} payload
+ * @returns {Promise<{ok: boolean, receipt?: MagnusIntentReceipt, error?: string, status?: number, ambiguous?: boolean}>}
+ */
+async function sendStoredIntent(payload) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), INTENT_TIMEOUT_MS);
+  try {
+    const response = await fetch('/api/magnus/intents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    const data = await response.json().catch(() => null);
+    if (response.ok) {
+      const receipt = normalizeReceipt(data);
+      if (receipt) {
+        recordReceipt(receipt);
+        return { ok: true, receipt, status: response.status };
+      }
+      return { ok: false, ambiguous: true, error: 'Ambiguous response from Bridge — recovering original request…', status: response.status };
+    }
+    const detail = (data && (data.detail || data.error)) || '';
+    if (isDefinitiveNonPersistingRejection(response.status, data)) {
+      if (magnus.inflightIntent && magnus.inflightIntent.client_id === payload.client_id) {
+        magnus.inflightIntent = null;
+        saveStoredInflightIntent(null);
+      }
+      if (response.status === 429) {
+        return { ok: false, error: detail || 'Rate limit reached — please wait a moment.', status: 429 };
+      }
+      if (response.status === 409) {
+        return { ok: false, error: detail || 'Conflict — agent or request state changed.', status: 409 };
+      }
+      if (response.status === 503) {
+        return { ok: false, error: detail || 'Magnus is unavailable right now.', status: 503 };
+      }
+      return { ok: false, error: detail || `Request failed (HTTP ${response.status}).`, status: response.status };
+    }
+    return { ok: false, ambiguous: true, error: detail || `Response uncertain (HTTP ${response.status}) — recovering original request…`, status: response.status };
+  } catch (_) {
+    return { ok: false, ambiguous: true, error: 'Connection lost before confirmation — recovering original request…' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Persist and submit one allowlisted Phase 2 intent via POST /api/magnus/intents.
+ * Enforces a single unresolved outbound intent globally so no subsequent action
+ * (DND, archive, etc.) can overwrite or clear an ambiguous create_agent's
+ * recovery identity.
+ * @param {MagnusIntentAction} action
+ * @param {Record<string, any>} args
+ * @returns {Promise<{ok: boolean, receipt?: MagnusIntentReceipt, error?: string, status?: number, ambiguous?: boolean}>}
+ */
+async function submitIntent(action, args) {
+  if (magnus.inflightIntent) {
+    return {
+      ok: false,
+      ambiguous: true,
+      error: 'An earlier action is awaiting recovery — check its status before starting another.',
+    };
+  }
+  /** @type {StoredOutboundIntent} */
+  const payload = {
+    schema_version: SCHEMA_VERSION,
+    client_id: newClientId(),
+    action,
+    args,
+  };
+  const persisted = saveStoredInflightIntent(payload);
+  if (!persisted && action === 'create_agent') {
+    return {
+      ok: false,
+      error: 'Local storage is unavailable — cannot safely guarantee at-most-once agent creation.',
+    };
+  }
+  magnus.inflightIntent = payload;
+  renderMagnus();
+  const result = await sendStoredIntent(payload);
+  renderMagnus();
+  return result;
+}
+
+/**
+ * Helper for Agent Detail sheet actions.
+ * @param {MagnusIntentAction} action
+ * @param {Record<string, any>} args
+ * @param {() => void} onAccepted
+ * @param {() => void} onError
+ */
+async function runAgentIntent(action, args, onAccepted, onError) {
+  const result = await submitIntent(action, args);
+  if (result.ok) {
+    onAccepted();
+    return;
+  }
+  if (result.ambiguous) {
+    onAccepted();
+    return;
+  }
+  magnus.activeIntent = null;
+  magnus.intentErrorText = result.error || 'Action failed.';
+  renderIntentBar();
+  onError();
+}
+
+function renderIntentBar() {
+  const bar = $('magnus-intent-bar');
+  if (!bar) return;
+  bar.textContent = '';
+
+  // Unconfirmed outbound request awaiting safe same-client_id recovery outranks
+  // older completed notices so the user never triggers a duplicate create.
+  if (magnus.inflightIntent) {
+    const inf = magnus.inflightIntent;
+    const label = intentActionLabel(inf.action);
+    bar.className = 'magnus-intent-bar intent-warn';
+    const msg = document.createElement('span');
+    msg.className = 'magnus-intent-msg';
+    msg.textContent = magnus.recoveringInflight
+      ? `${label}: connecting to recover status… (do not retry)`
+      : `${label}: response lost — check status with same request (do not retry create)`;
+    bar.appendChild(msg);
+    const checkBtn = document.createElement('button');
+    checkBtn.type = 'button';
+    checkBtn.className = 'magnus-intent-open';
+    checkBtn.dataset.action = 'recover_intent';
+    checkBtn.textContent = 'Check status';
+    checkBtn.disabled = magnus.recoveringInflight;
+    checkBtn.addEventListener('click', () => { void rehydratePendingIntents(); });
+    bar.appendChild(checkBtn);
+    return;
+  }
+
+  if (magnus.intentErrorText) {
+    bar.className = 'magnus-intent-bar intent-error';
+    const msg = document.createElement('span');
+    msg.className = 'magnus-intent-msg';
+    msg.textContent = magnus.intentErrorText;
+    bar.appendChild(msg);
+    bar.appendChild(makeIntentDismissBtn());
+    return;
+  }
+
+  const r = magnus.activeIntent;
+  if (!r) {
+    bar.className = 'magnus-intent-bar hidden';
+    return;
+  }
+
+  const label = intentActionLabel(r.action);
+  const targetAgent = r.agent_id
+    ? magnus.snapshot.agents.find((a) => a.id === r.agent_id) || null
+    : null;
+  const targetBridged = !!(targetAgent && targetAgent.bridge_contact_id &&
+    isValidTarget(targetAgent.bridge_contact_id));
+
+  let text = '';
+  let tone = 'intent-pending';
+  switch (r.status) {
+    case 'pending':
+    case 'dispatched':
+      text = `${label}…`;
+      tone = 'intent-pending';
+      break;
+    case 'applied':
+      if (r.action === 'create_agent' && r.agent_id && !targetBridged) {
+        text = 'Agent created — connecting to Bridge… (do not retry create)';
+        tone = 'intent-pending';
+      } else {
+        text = `${label} succeeded.`;
+        tone = 'intent-ok';
+      }
+      break;
+    case 'indeterminate':
+      text = `${label} outcome unknown — check the roster before retrying.`;
+      tone = 'intent-warn';
+      break;
+    case 'rejected':
+    case 'expired':
+      text = r.error ? `${label} failed: ${r.error}` : `${label} ${r.status}.`;
+      tone = 'intent-error';
+      break;
+    default:
+      text = `${label}: ${r.status}`;
+  }
+
+  bar.className = 'magnus-intent-bar ' + tone;
+  const msg = document.createElement('span');
+  msg.className = 'magnus-intent-msg';
+  msg.textContent = text;
+  bar.appendChild(msg);
+
+  // If create/resurrect succeeded and the agent is now bridged, offer a one-tap jump to chat.
+  // If it exists in the Magnus roster but isn't bridged yet (e.g. session capture pending),
+  // offer direct inspection rather than prompting a duplicate create.
+  if (r.status === 'applied' && targetAgent) {
+    if (targetBridged && targetAgent.bridge_contact_id) {
+      const targetId = targetAgent.bridge_contact_id;
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'magnus-intent-open';
+      openBtn.textContent = 'Open chat →';
+      openBtn.addEventListener('click', () => {
+        magnus.activeIntent = null;
+        renderIntentBar();
+        navigateToThread(targetId);
+      });
+      bar.appendChild(openBtn);
+    } else if (r.action === 'create_agent') {
+      const inspectBtn = document.createElement('button');
+      inspectBtn.type = 'button';
+      inspectBtn.className = 'magnus-intent-open';
+      inspectBtn.textContent = 'Inspect';
+      inspectBtn.addEventListener('click', () => openAgentSheet(targetAgent));
+      bar.appendChild(inspectBtn);
+    }
+  }
+
+  bar.appendChild(makeIntentDismissBtn());
+}
+
+function makeIntentDismissBtn() {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'magnus-intent-dismiss';
+  btn.setAttribute('aria-label', 'Dismiss status');
+  btn.textContent = '✕';
+  btn.addEventListener('click', () => {
+    magnus.activeIntent = null;
+    magnus.intentErrorText = null;
+    renderIntentBar();
+  });
+  return btn;
+}
+
+/** @param {MagnusProvider} prov */
+function setCreateProvider(prov) {
+  magnus.createProvider = prov;
+  document.querySelectorAll('#magnus-create-providers .magnus-chip').forEach((el) => {
+    const btn = /** @type {HTMLElement} */ (el);
+    const on = btn.dataset.provider === prov;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+}
+
+function openCreateSheet() {
+  const sheet = $('magnus-create-sheet');
+  const select = /** @type {HTMLSelectElement | null} */ ($('magnus-create-project'));
+  const nameIn = /** @type {HTMLInputElement | null} */ ($('magnus-create-name'));
+  const taskIn = /** @type {HTMLTextAreaElement | null} */ ($('magnus-create-task'));
+  const errEl = $('magnus-create-error');
+  const submitBtn = /** @type {HTMLButtonElement | null} */ ($('magnus-create-submit'));
+  if (!sheet || !select || !nameIn || !taskIn || !errEl || !submitBtn) return;
+
+  select.textContent = '';
+  for (const proj of magnus.snapshot.projects) {
+    const opt = document.createElement('option');
+    opt.value = proj.id;
+    opt.textContent = proj.name ? `${proj.name} (${shortDir(proj.directory)})` : shortDir(proj.directory);
+    select.appendChild(opt);
+  }
+  nameIn.value = '';
+  taskIn.value = '';
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+  magnus.createSubmitting = false;
+  submitBtn.disabled = magnus.snapshot.projects.length === 0;
+  setCreateProvider(magnus.createProvider || 'claude');
+  openModal(sheet, $('magnus-create-project'));
+}
+
+function closeCreateSheet() {
+  magnus.createSubmitting = false;
+  closeModal($('magnus-create-sheet'));
+}
+
+/** @param {string} name */
+function isSafeAgentName(name) {
+  return !name || (name.length <= MAX_AGENT_NAME_CHARS && SAFE_AGENT_NAME_RE.test(name));
+}
+
+/** @param {SubmitEvent} e */
+async function handleCreateSubmit(e) {
+  e.preventDefault();
+  if (magnus.createSubmitting) return;
+  const select = /** @type {HTMLSelectElement | null} */ ($('magnus-create-project'));
+  const nameIn = /** @type {HTMLInputElement | null} */ ($('magnus-create-name'));
+  const taskIn = /** @type {HTMLTextAreaElement | null} */ ($('magnus-create-task'));
+  const errEl = $('magnus-create-error');
+  const submitBtn = /** @type {HTMLButtonElement | null} */ ($('magnus-create-submit'));
+  if (!select || !nameIn || !taskIn || !errEl || !submitBtn) return;
+
+  const showErr = (msg) => {
+    errEl.textContent = msg;
+    errEl.classList.remove('hidden');
+  };
+
+  const projectId = select.value;
+  if (!projectId) { showErr('Choose a project first.'); return; }
+  const name = nameIn.value.trim();
+  if (!isSafeAgentName(name)) {
+    showErr('Name must start with a letter or digit and use only letters, numbers, and hyphens (max 64 characters).');
+    return;
+  }
+  const task = taskIn.value.trim();
+  if (task && new TextEncoder().encode(task).length > MAX_INITIAL_TASK_BYTES) {
+    showErr('Initial task exceeds the 8 KB limit.');
+    return;
+  }
+
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+  magnus.createSubmitting = true;
+  submitBtn.disabled = true;
+
+  /** @type {Record<string, any>} */
+  const args = { project_id: projectId, provider: magnus.createProvider };
+  if (name) args.name = name;
+  if (task) args.initial_message = task;
+
+  const result = await submitIntent('create_agent', args);
+  magnus.createSubmitting = false;
+  submitBtn.disabled = false;
+  if (result.ok || result.ambiguous) {
+    // On ambiguous transport loss, close the form and keep the exact persisted
+    // outbound request in the recovery bar so the user cannot accidentally mint
+    // a second client_id and duplicate the agent.
+    closeCreateSheet();
+  } else {
+    showErr(result.error || 'Couldn’t start agent.');
+  }
+}
+
+async function handleToggleDnd() {
+  if (!magnus.snapshot.available || magnus.dndSubmitting) return;
+  magnus.dndSubmitting = true;
+  renderMagnus();
+  const res = await submitIntent('toggle_dnd', { dnd: !magnus.snapshot.dnd });
+  magnus.dndSubmitting = false;
+  if (!res.ok) {
+    magnus.activeIntent = null;
+    magnus.intentErrorText = res.error || 'Couldn’t toggle DND.';
+  }
+  renderMagnus();
 }
 
 /* ---------- On-Demand Review Detail Reader ---------- */
@@ -1004,7 +1700,9 @@ function renderDetailMessage(root, msg) {
 export function closeMagnusSheets() {
   magnus.reviewReqGen++;
   magnus.openReviewId = null;
+  magnus.createSubmitting = false;
   closeNavDrawer();
+  closeModal($('magnus-create-sheet'));
   closeModal($('magnus-agent-sheet'));
   closeModal($('magnus-review-sheet'));
 }
@@ -1034,6 +1732,18 @@ document.getElementById('nav-settings')?.addEventListener('click', () => {
 });
 
 document.getElementById('magnus-refresh')?.addEventListener('click', () => { void refreshMagnus(); });
+document.getElementById('magnus-new-btn')?.addEventListener('click', openCreateSheet);
+document.getElementById('magnus-dnd-pill')?.addEventListener('click', () => { void handleToggleDnd(); });
+document.getElementById('magnus-create-close')?.addEventListener('click', closeCreateSheet);
+document.getElementById('magnus-create-backdrop')?.addEventListener('click', closeCreateSheet);
+document.getElementById('magnus-create-form')?.addEventListener('submit', (e) => {
+  void handleCreateSubmit(/** @type {SubmitEvent} */ (e));
+});
+document.getElementById('magnus-create-providers')?.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('.magnus-chip'));
+  if (!btn || !btn.dataset.provider) return;
+  setCreateProvider(/** @type {MagnusProvider} */ (btn.dataset.provider));
+});
 
 document.getElementById('magnus-search')?.addEventListener('input', (e) => {
   magnus.query = /** @type {HTMLInputElement} */ (e.target).value || '';
@@ -1062,7 +1772,9 @@ document.getElementById('magnus-review-backdrop')?.addEventListener('click', () 
 
 document.addEventListener('keydown', (e) => {
   if (/** @type {KeyboardEvent} */ (e).key !== 'Escape') return;
-  if (!$('magnus-review-sheet')?.classList.contains('hidden')) {
+  if (!$('magnus-create-sheet')?.classList.contains('hidden')) {
+    closeCreateSheet();
+  } else if (!$('magnus-review-sheet')?.classList.contains('hidden')) {
     magnus.reviewReqGen++;
     magnus.openReviewId = null;
     closeModal($('magnus-review-sheet'));

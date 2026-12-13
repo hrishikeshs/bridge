@@ -257,3 +257,32 @@ interface MagnusReviewDetail {
   rounds?: MagnusReviewRound[];
   round?: MagnusReviewRound | null;
 }
+
+/* ---------- Mobile Magnus Phase 2 intent/receipt contract ---------- */
+
+type MagnusIntentAction =
+  | 'create_agent'
+  | 'archive_agent'
+  | 'resurrect_agent'
+  | 'suspend_agent'
+  | 'resume_agent'
+  | 'toggle_dnd';
+
+type MagnusIntentStatus =
+  | 'pending'
+  | 'dispatched'
+  | 'applied'
+  | 'rejected'
+  | 'indeterminate'
+  | 'expired';
+
+interface MagnusIntentReceipt {
+  intent_id: string;
+  client_id: string;
+  action: MagnusIntentAction | string;
+  status: MagnusIntentStatus;
+  created_at?: string | null;
+  updated_at?: string | null;
+  agent_id?: string | null;
+  error?: string | null;
+}
