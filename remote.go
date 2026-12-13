@@ -174,6 +174,7 @@ func remoteReapLocked() {
 // Caller holds remoteMu.
 func remoteDeleteLeaseLocked(token string) {
 	delete(remoteLeases, token)
+	magnusIntentDropLeaseLocked(token)
 	for cid, t := range remoteLeaseByContact {
 		if t == token {
 			delete(remoteLeaseByContact, cid)

@@ -100,6 +100,7 @@ func runServe(port int) error {
 	loadHistory()
 	loadMyStatus() // restore the human's away line (the AIM auto-responder text)
 	loadTails()    // restore per-contact tail offsets so a restart resumes, not skips (4b)
+	loadMagnusIntents()
 
 	daemonStartUnix = timeNowUnix() // exposed on /api/status; anchors the wake watchdog
 
@@ -195,6 +196,10 @@ func route(w http.ResponseWriter, r *http.Request) {
 		handleStatus(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/magnus":
 		handleMagnusStatus(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/magnus/intents":
+		handleMagnusIntentSubmit(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/magnus/intents/"):
+		handleMagnusIntentGet(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/magnus/reviews/"):
 		handleMagnusReview(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/screen":

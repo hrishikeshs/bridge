@@ -81,6 +81,10 @@ func handleLocal(w http.ResponseWriter, r *http.Request) {
 		handleTransportActivity(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/magnus/snapshot":
 		handleMagnusSnapshot(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/local/transport/magnus/intents":
+		handleMagnusIntentPull(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/magnus/receipt":
+		handleMagnusIntentReceipt(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/local/transport/mail":
 		handleTransportMail(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/local/transport/ack":
