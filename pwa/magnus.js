@@ -1081,6 +1081,24 @@ function renderProjectSection(root, projects) {
 
     const actions = document.createElement('div');
     actions.className = 'magnus-project-actions';
+    const projRoom = state.rooms.find((r) =>
+      r.kind === 'project' && (
+        (r.directory && proj.directory && shortDir(r.directory) === shortDir(proj.directory)) ||
+        (r.name && proj.name && r.name.toLowerCase() === '#' + proj.name.toLowerCase())
+      ));
+    if (projRoom) {
+      const chanBtn = document.createElement('button');
+      chanBtn.type = 'button';
+      chanBtn.className = 'magnus-project-btn';
+      chanBtn.dataset.action = 'open_project_channel';
+      chanBtn.textContent = projRoom.name;
+      chanBtn.setAttribute('aria-label', `Open channel ${projRoom.name}`);
+      chanBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        navigateToThread(projRoom.id);
+      });
+      actions.appendChild(chanBtn);
+    }
     const newInProj = document.createElement('button');
     newInProj.type = 'button';
     newInProj.className = 'magnus-project-btn';

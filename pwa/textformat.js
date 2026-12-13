@@ -339,29 +339,44 @@ export function appendRich(parent, text) {
   if (cursor < text.length) appendLinkified(parent, text.slice(cursor));
 }
 
-/* Append TEXT to PARENT, turning http(s) URLs into tappable links. Builds
-   text and anchor nodes directly — never innerHTML — so message content
-   cannot inject markup. Trailing sentence punctuation stays out of the href. */
+/* Append TEXT to PARENT, turning http(s) URLs into tappable links and
+   @agent mentions into subtle inline chips. Builds text, span, and anchor
+   nodes directly — never innerHTML — so message content cannot inject markup. */
 /** @param {HTMLElement} parent @param {string} text */
 export function appendLinkified(parent, text) {
-  const re = /https?:\/\/[^\s]+/g;
+  const re = /(https?:\/\/[^\s]+)|((?:^|[\s(])@[A-Za-z0-9][A-Za-z0-9_-]{0,63}\b)/g;
   let cursor = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
-    let url = m[0];
-    const trail = url.match(/[.,!?;:'")\]}>]+$/);
-    if (trail) url = url.slice(0, -trail[0].length);
-    if (!url) continue;
-    if (m.index > cursor) {
-      parent.appendChild(document.createTextNode(text.slice(cursor, m.index)));
+    if (m[1]) {
+      let url = m[1];
+      const trail = url.match(/[.,!?;:'")\]}>]+$/);
+      if (trail) url = url.slice(0, -trail[0].length);
+      if (!url) continue;
+      if (m.index > cursor) {
+        parent.appendChild(document.createTextNode(text.slice(cursor, m.index)));
+      }
+      const a = document.createElement('a');
+      a.href = url;                 // regex guarantees an http(s) scheme
+      a.textContent = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      parent.appendChild(a);
+      cursor = m.index + url.length;
+    } else if (m[2]) {
+      const raw = m[2];
+      const atIdx = raw.indexOf('@');
+      const lead = raw.slice(0, atIdx);
+      const handle = raw.slice(atIdx);
+      if (m.index + lead.length > cursor) {
+        parent.appendChild(document.createTextNode(text.slice(cursor, m.index + lead.length)));
+      }
+      const chip = document.createElement('span');
+      chip.className = 'md-mention';
+      chip.textContent = handle;
+      parent.appendChild(chip);
+      cursor = m.index + raw.length;
     }
-    const a = document.createElement('a');
-    a.href = url;                 // regex guarantees an http(s) scheme
-    a.textContent = url;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    parent.appendChild(a);
-    cursor = m.index + url.length;
   }
   if (cursor < text.length) {
     parent.appendChild(document.createTextNode(text.slice(cursor)));

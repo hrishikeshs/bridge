@@ -88,7 +88,16 @@ export function renderList() {
   }
   empty.classList.add('hidden');
   const rows = state.contacts.slice();
-  for (const r of state.rooms) rows.push({ id: r.id, name: r.name, room: true });
+  for (const r of state.rooms) {
+    rows.push({
+      id: r.id,
+      name: r.name,
+      room: true,
+      kind: r.kind,
+      directory: r.directory,
+      members: r.members,
+    });
+  }
   rows.sort(listSort);
   const shown = applyFocus(rows);
   list.innerHTML = '';
@@ -129,20 +138,26 @@ export function updateUnreadTotals() {
   }
 }
 
-// The #crew row: a 📢 monogram (no presence dot — a room has no health), a
-// persistent "everyone — party line" subtitle in place of an away line, the
-// newest-message preview, and an unread badge — all from the same helpers a
-// contact row uses, keyed on the room's string id.
+// Room rows: #crew ("everyone — party line") or a #project channel
+// ("#options-whisper" — unified project stream across its 2–4 member agents).
 function makeRoomRow(room) {
   const id = room.id;
+  const isProject = room.kind === 'project';
+  const memberContacts = isProject && Array.isArray(room.members)
+    ? room.members.map((mid) => state.contacts.find((c) => c.id === mid)).filter(Boolean)
+    : [];
+  const attnMember = memberContacts.find((c) => contactNeedsAttention(c)) || null;
+  const liveCount = memberContacts.filter((c) => c.status !== 'offline').length;
+
   const row = document.createElement('button');
-  row.className = 'row room';
+  row.className = 'row room' + (isProject ? ' project-room' : '') + (attnMember ? ' attn' : '');
   row.dataset.contactId = id;
   row.onclick = () => navigateToThread(id);
 
   const av = document.createElement('span');
-  av.className = 'avatar room-avatar';
-  av.textContent = '📢';
+  av.className = 'avatar room-avatar' + (isProject ? ' project-avatar' : '');
+  if (isProject) av.style.background = avatarColor(room.name);
+  av.textContent = isProject ? '#' : '📢';
   av.setAttribute('aria-hidden', 'true');
   row.appendChild(av);
 
@@ -151,27 +166,43 @@ function makeRoomRow(room) {
 
   const top = document.createElement('span');
   top.className = 'row-top';
-  const name = document.createElement('span');
-  name.className = 'row-name';
-  name.textContent = room.name || '#crew';
+  if (isProject) {
+    const nameLine = document.createElement('span');
+    nameLine.className = 'name-line';
+    const name = document.createElement('span');
+    name.className = 'row-name';
+    name.textContent = room.name || '#project';
+    nameLine.appendChild(name);
+    const countBadge = document.createElement('span');
+    countBadge.className = 'transport-badge';
+    countBadge.textContent = liveCount > 0 ? `${liveCount} live` : `${memberContacts.length} agents`;
+    nameLine.appendChild(countBadge);
+    top.appendChild(nameLine);
+  } else {
+    const name = document.createElement('span');
+    name.className = 'row-name';
+    name.textContent = room.name || '#crew';
+    top.appendChild(name);
+  }
   const time = document.createElement('span');
   time.className = 'row-time';
   const ms = lastActivityMs(room);
   time.textContent = ms ? listTime(ms) : '';
-  top.appendChild(name);
   top.appendChild(time);
   main.appendChild(top);
 
   const st = document.createElement('span');
   st.className = 'row-status';
-  st.textContent = 'everyone — party line';
+  st.textContent = isProject
+    ? (memberContacts.map((c) => c.name).join(', ') || 'project channel')
+    : 'everyone — party line';
   main.appendChild(st);
 
   const bottom = document.createElement('span');
   bottom.className = 'row-bottom';
   const preview = document.createElement('span');
   preview.className = 'row-preview';
-  const p = roomPreview(id);
+  const p = roomPreview(id, attnMember, memberContacts);
   if (p.cls) preview.classList.add(p.cls);
   preview.textContent = p.text;
   bottom.appendChild(preview);
@@ -184,16 +215,23 @@ function makeRoomRow(room) {
   }
   main.appendChild(bottom);
   row.appendChild(main);
-  row.setAttribute('aria-label', [room.name || '#crew', 'everyone', p.text,
+  row.setAttribute('aria-label', [room.name || '#crew', st.textContent, p.text,
     n > 0 ? n + ' unread' : ''].filter(Boolean).join(', '));
   return row;
 }
 
-// The room's own preview derivation — the newest room message, reusing the same
-// helpers previewFor leans on. In a room an inbound bubble wears its author, so
-// the preview prefixes the author's name (yours says "You:"). Empty when the
-// room has no messages yet (the subtitle already says what it is).
-function roomPreview(id) {
+// Room preview derivation: open member approval or typing in a #project channel
+// takes precedence, followed by the newest message across the room/project.
+function roomPreview(id, attnMember, memberContacts) {
+  if (attnMember) {
+    return { text: '🔔 ' + (attnMember.name || 'agent') + ' needs your approval', cls: 'alert' };
+  }
+  if (Array.isArray(memberContacts) && memberContacts.length) {
+    const typingMember = memberContacts.find((c) => (state.typing.get(c.id) || 0) > Date.now());
+    if (typingMember) {
+      return { text: (typingMember.name || 'agent') + ' is working…', cls: 'typing' };
+    }
+  }
   const item = newestMessage(id);
   if (!item) return { text: '', cls: 'muted' };
   const out = item.type === 'sent' || item.mstate !== undefined;   // event vs outbox echo

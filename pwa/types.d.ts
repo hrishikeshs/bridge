@@ -79,6 +79,12 @@ interface BridgeEvent {
   /** 'sent' events: the quoted bubble this reply was composed against. */
   quote_name?: string;
   quote_excerpt?: string;
+  /** Root Event.ID when this event belongs to a reply thread. */
+  thread_id?: number;
+  /** Whether a threaded reply should also echo in the main channel stream. */
+  also_channel?: boolean;
+  /** Resolved @-mentioned agent names (or "all") on room messages. */
+  mentions?: string[];
   /** Transient typing lifecycle. Absent means a legacy six-second pulse. */
   active?: boolean;
 }
@@ -91,6 +97,8 @@ interface PendingMsg {
   text: string;
   image?: string | null;
   quote?: Quote | null;
+  threadId?: number;
+  alsoChannel?: boolean;
   ts: string;
   mstate: 'sending' | 'sent' | 'failed' | 'queued';
   inflight?: boolean;
@@ -147,6 +155,8 @@ interface State {
   wired: boolean;
   hydrated: boolean;
   routeReady: boolean;
+  /** Root Event.ID of the currently open Slack-style reply thread drawer, or null. */
+  openThreadRootId?: number | null;
   /** Set true after the first /api/status; gates the "Mac was asleep" banner. */
   wakeSeenOnce?: boolean;
 }

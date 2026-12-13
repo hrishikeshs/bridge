@@ -248,6 +248,7 @@ func flushMailbox(c *Contact) {
 		if err := deliverMailboxGroup(c, text, group[0].DeliveryID); err != nil {
 			return // leave the group (and the rest) queued for the next flush
 		}
+		setContactActiveThread(c.ID, group[len(group)-1].ThreadID)
 		for _, m := range group {
 			if m.Emitted {
 				continue
@@ -255,9 +256,9 @@ func flushMailbox(c *Contact) {
 			// Offline-queued mail emits on delivery: peer messages wear their
 			// author (see handleLocalSend), phone messages remain "sent".
 			if m.Via == "bridge" {
-				Emit("peer", c.ID, m.From, m.Text)
+				emitEvent(Event{Type: "peer", Agent: c.ID, Name: m.From, Text: m.Text, ThreadID: m.ThreadID})
 			} else {
-				Emit("sent", c.ID, c.Name, m.Text)
+				emitEvent(Event{Type: "sent", Agent: c.ID, Name: c.Name, Text: m.Text, ThreadID: m.ThreadID})
 			}
 		}
 		registry.DropMailbox(c.ID, group)

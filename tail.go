@@ -191,8 +191,9 @@ func pollReplies(c *Contact) {
 	if len(texts) > 0 {
 		EmitTypingStop(c.ID, c.Name)
 		registry.SetHealth(c.ID, "ok")
+		tid := contactActiveThread(c.ID)
 		for _, t := range texts {
-			Emit("reply", c.ID, c.Name, t)
+			emitEvent(Event{Type: "reply", Agent: c.ID, Name: c.Name, Text: t, ThreadID: tid})
 			dispatchPluginEvent("reply.out", c, map[string]any{"text": t})
 		}
 	} else if consumed > 0 {

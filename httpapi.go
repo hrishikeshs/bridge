@@ -199,15 +199,20 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	var req struct {
-		Agent    string `json:"agent"`
-		Text     string `json:"text"`
-		ClientID string `json:"client_id"`
-		Quote    *struct {
+		Agent       string `json:"agent"`
+		Text        string `json:"text"`
+		ClientID    string `json:"client_id"`
+		ThreadID    int64  `json:"thread_id"`
+		AlsoChannel bool   `json:"also_channel"`
+		Quote       *struct {
 			Name    string `json:"name"`
 			Excerpt string `json:"excerpt"`
 		} `json:"quote"`
 	}
 	_ = json.Unmarshal(data, &req)
+	if req.ThreadID < 0 {
+		req.ThreadID = 0
+	}
 
 	if strings.TrimSpace(req.Text) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty"})
@@ -228,29 +233,43 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 		qName = sanitizeExcerpt(req.Quote.Name, quoteMaxNameRunes)
 		qExcerpt = sanitizeExcerpt(req.Quote.Excerpt, quoteMaxExcerptRunes)
 	}
-	deliverText := decorateQuote(qName, qExcerpt, req.Text)
+	inlineQName, inlineQExcerpt := qName, qExcerpt
+	if inlineQName == "" && inlineQExcerpt == "" && req.ThreadID > 0 {
+		inlineQName, inlineQExcerpt = threadContextQuote(req.ThreadID)
+	}
+	deliverText := decorateQuote(inlineQName, inlineQExcerpt, req.Text)
 
-	// Party line: a send to a room fans out to every registered contact instead
-	// of resolving one. The client_id claim/commit is identical to the 1:1 path
-	// (a racing retry is a safe duplicate ack), and a durably-queued fan-out IS
-	// success — so an all-offline crew still acks 200 (the round-2 rule); there
-	// is no per-member "offline" 409 here. Branched before registry.Resolve
-	// because a room is never a registered contact.
+	// Room / Project Channel send: resolves #crew or #project, routes to
+	// @-mentioned members when named (or thread participants inside a thread, or
+	// all room members when unmentioned / @all), and emits one room event.
 	if isRoom(req.Agent) {
+		room, okRoom := resolveRoom(req.Agent)
+		if !okRoom {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown-room"})
+			return
+		}
 		if !claimClientID(req.ClientID) {
 			audit("send-duplicate-dropped", req.Text, id)
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
 			return
 		}
-		fanoutRoom(authConfig.UserMention, "phone", deliverText, "")
-		releaseClientID(req.ClientID, true) // durably queued to every member: a retry is a safe duplicate ack
-		audit("send-room", req.Text, id)
-		roomHumanSpoke(req.Agent) // a human message reopens every agent's speaking slot
-		// Exactly one event carries the room message — the ORIGINAL text plus the
-		// structured quote fields (like a 1:1 "sent"), keyed to the room id so the
-		// phone folds it into the #crew thread. The fan-out mail is all
-		// Emitted:true, so no member's flush emits a second bubble.
-		emitEvent(Event{Type: "sent", Agent: roomCrewID, Name: roomCrewName, Text: req.Text, ClientID: req.ClientID, QuoteName: qName, QuoteExcerpt: qExcerpt})
+		members := roomContacts(room)
+		mentioned, mentionNames, mentionAll := extractRoomMentions(req.Text, members)
+		targets := members
+		if len(mentioned) > 0 && !mentionAll {
+			targets = mentioned
+		} else if !mentionAll && req.ThreadID > 0 {
+			targets = threadParticipantContacts(req.ThreadID, members)
+		}
+		fanoutContacts(targets, authConfig.UserMention, "phone", room.Name, deliverText, "", req.ThreadID)
+		releaseClientID(req.ClientID, true) // durably queued to every selected member
+		audit("send-room", room.Name+": "+req.Text, id)
+		roomHumanSpoke(room.ID) // a human message reopens every agent's speaking slot in this room
+		emitEvent(Event{
+			Type: "sent", Agent: room.ID, Name: room.Name, Text: req.Text,
+			ClientID: req.ClientID, QuoteName: qName, QuoteExcerpt: qExcerpt,
+			ThreadID: req.ThreadID, AlsoChannel: req.AlsoChannel, Mentions: mentionNames,
+		})
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
@@ -270,7 +289,7 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 	c := registry.Resolve(req.Agent)
 	if c == nil || c.Status != "live" {
 		if c != nil {
-			registry.Queue(c.ID, MailMessage{From: authConfig.UserMention, Via: "phone", Text: deliverText, TS: nowUTC()})
+			registry.Queue(c.ID, MailMessage{From: authConfig.UserMention, Via: "phone", Text: deliverText, TS: nowUTC(), ThreadID: req.ThreadID})
 			releaseClientID(req.ClientID, true) // durably queued: a retry must not re-queue
 			// message.in fires on durable ACCEPT, not send-keys success — a
 			// queued message is in the system (same standard H1 holds the
@@ -289,13 +308,17 @@ func handleSend(w http.ResponseWriter, r *http.Request, id string) {
 	// daemon has it"; delivery follows when the burst window closes
 	// (coalesce.go). Emitted:true — the "sent" event below is the one the
 	// thread shows; the flush must not emit a duplicate.
-	holdInbound(c, MailMessage{From: authConfig.UserMention, Via: "phone", Text: deliverText, TS: nowUTC(), Emitted: true})
+	holdInbound(c, MailMessage{From: authConfig.UserMention, Via: "phone", Text: deliverText, TS: nowUTC(), ThreadID: req.ThreadID, Emitted: true})
 	releaseClientID(req.ClientID, true) // durably queued: a retry is now a safe duplicate ack
 	audit("send", c.Name+": "+req.Text, id)
 	// The "sent" event carries the ORIGINAL text plus the structured quote
 	// fields, so the phone renders the quote inset (live + history replay) while
 	// the agent got the (re …) decoration inline above.
-	emitEvent(Event{Type: "sent", Agent: c.ID, Name: c.Name, Text: req.Text, ClientID: req.ClientID, QuoteName: qName, QuoteExcerpt: qExcerpt})
+	emitEvent(Event{
+		Type: "sent", Agent: c.ID, Name: c.Name, Text: req.Text,
+		ClientID: req.ClientID, QuoteName: qName, QuoteExcerpt: qExcerpt,
+		ThreadID: req.ThreadID, AlsoChannel: req.AlsoChannel,
+	})
 	dispatchPluginEvent("message.in", c, map[string]any{"text": req.Text, "via": "phone", "queued": false})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -335,36 +358,66 @@ func handleReact(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	req.Emoji = safeEmoji
-	// The target must be a real, reactable event in THIS agent's thread. Resolve
-	// the handle to its contact id and match it against the stored event's Agent
-	// (the thread it lives in), so a phone can't react across threads or onto a
-	// non-message (an approval card, a status).
-	c := registry.Resolve(req.Agent)
+	// The target must be a real, reactable event in THIS agent's thread (or a
+	// room peer message authored by a contact when tapped from a room/channel).
 	target, found := eventByID(req.EventID)
-	if c == nil || !found || target.Agent != c.ID || !reactableType(target.Type) {
+	if !found || !reactableType(target.Type) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no-event"})
 		return
+	}
+	var c *Contact
+	if isRoom(target.Agent) {
+		// A room peer bubble carries target.Name = author name; allow reacting
+		// when req.Agent names either that room or the author contact.
+		if req.Agent != target.Agent {
+			if rc := registry.Resolve(req.Agent); rc == nil || rc.Name != target.Name {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "no-event"})
+				return
+			}
+		}
+		c = registry.Resolve(target.Name)
+	} else {
+		c = registry.Resolve(req.Agent)
+		if c == nil || target.Agent != c.ID {
+			// Also allow reacting from a project channel that includes target.Agent.
+			if room, okRoom := resolveRoom(req.Agent); okRoom && room.Kind == "project" {
+				for _, mid := range room.Members {
+					if mid == target.Agent {
+						c = registry.Resolve(target.Agent)
+						break
+					}
+				}
+			}
+			if c == nil || target.Agent != c.ID {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "no-event"})
+				return
+			}
+		}
+	}
+	reactThread := target.Agent
+	actorLabel := target.Name
+	if c != nil {
+		actorLabel = c.Name
 	}
 	// Idempotent: a double-tap (or two phones agreeing) is a quiet 200, no second
 	// event and no second delivery.
 	if reactionExists(req.EventID, authConfig.UserMention, req.Emoji) {
-		audit("react-duplicate", c.Name+" "+req.Emoji, id)
+		audit("react-duplicate", actorLabel+" "+req.Emoji, id)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
 		return
 	}
-	audit("react", fmt.Sprintf("%s %s: %.60s", c.Name, req.Emoji, target.Text), id)
+	audit("react", fmt.Sprintf("%s %s: %.60s", actorLabel, req.Emoji, target.Text), id)
 	// The durable record the phone folds into a badge (live SSE + history replay).
-	emitEvent(Event{Type: "reaction", Agent: c.ID, Name: authConfig.UserMention, Text: req.Emoji, Target: req.EventID})
-	// Let the agent feel it — a guarded, coalesced delivery (never a bare
-	// send-keys) of a sanitized echo of its own line. Emitted:true so the flush
-	// adds no "sent" bubble; the "reaction" event above is the only record.
-	holdInbound(c, MailMessage{
-		From:    authConfig.UserMention,
-		Via:     "phone",
-		Text:    reactionDelivery(req.Emoji, target.Text),
-		TS:      nowUTC(),
-		Emitted: true,
-	})
+	emitEvent(Event{Type: "reaction", Agent: reactThread, Name: authConfig.UserMention, Text: req.Emoji, Target: req.EventID})
+	if c != nil {
+		holdInbound(c, MailMessage{
+			From:    authConfig.UserMention,
+			Via:     "phone",
+			Text:    reactionDelivery(req.Emoji, target.Text),
+			TS:      nowUTC(),
+			Emitted: true,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

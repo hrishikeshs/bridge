@@ -114,6 +114,10 @@ type MailMessage struct {
 	// so a room message and a 1:1 message from the same sender never merge into
 	// one frame. Additive and omitempty — a pre-rooms mailbox file loads unchanged.
 	Room string `json:"room,omitempty"`
+	// ThreadID carries the root Event.ID when this message is a threaded reply,
+	// kept distinct in mailboxGroupEnd so threaded and top-level turns do not
+	// merge into one turn-binding group.
+	ThreadID int64 `json:"thread_id,omitempty"`
 	// Emitted marks a message whose "sent" event was already emitted at accept
 	// time (the live/coalescing path), so the flush must not emit it again.
 	Emitted bool `json:"emitted,omitempty"`
@@ -771,7 +775,7 @@ func mailboxGroupEnd(q []MailMessage) int {
 		m := q[end]
 		// Room is part of the key so a room message and a 1:1 message from the
 		// same sender never share a provenance frame.
-		if m.From != q[0].From || m.Via != q[0].Via || m.Room != q[0].Room {
+		if m.From != q[0].From || m.Via != q[0].Via || m.Room != q[0].Room || m.ThreadID != q[0].ThreadID {
 			break
 		}
 		if end >= mailGroupMaxMsgs || total+len(m.Text) > mailGroupMaxBytes {

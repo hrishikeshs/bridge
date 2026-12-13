@@ -18,6 +18,21 @@
 
 import { state } from './app.js';
 
+/** @param {string} targetId @returns {Set<string> | null} */
+export function projectChannelMemberSet(targetId) {
+  const room = state.rooms.find((r) => r.id === targetId);
+  if (!room || room.kind !== 'project' || !Array.isArray(room.members)) return null;
+  return new Set(room.members);
+}
+
+/** @param {string | undefined} eventAgent @param {string} targetId @param {Set<string> | null} [members] @returns {boolean} */
+export function eventTouchesTarget(eventAgent, targetId, members) {
+  if (!eventAgent) return false;
+  if (eventAgent === targetId) return true;
+  const set = members !== undefined ? members : projectChannelMemberSet(targetId);
+  return !!(set && set.has(eventAgent));
+}
+
 /** @param {string} contactId */
 export function markSeen(contactId) {
   state.lastSeen[contactId] = state.lastEventId;
@@ -31,9 +46,10 @@ export function markSeen(contactId) {
 /** @param {string} contactId @returns {number} */
 export function unreadCount(contactId) {
   const seen = state.lastSeen[contactId] || 0;
+  const members = projectChannelMemberSet(contactId);
   let n = 0;
   for (const e of state.events) {
-    if (e.agent === contactId && e.id > seen &&
+    if (eventTouchesTarget(e.agent, contactId, members) && e.id > seen &&
         (e.type === 'reply' || e.type === 'mention' || e.type === 'peer')) n++;
   }
   return n;
@@ -43,18 +59,21 @@ export function unreadCount(contactId) {
 // event or a not-yet-confirmed outbox echo — whichever is more recent.
 /** @param {string} id @returns {MessageLike | null} */
 export function newestMessage(id) {
+  const members = projectChannelMemberSet(id);
   /** @type {BridgeEvent | null} */
   let ev = null;
   for (let i = state.events.length - 1; i >= 0; i--) {
     const e = state.events[i];
-    if (e.agent === id && (e.type === 'reply' || e.type === 'mention' ||
+    if (eventTouchesTarget(e.agent, id, members) && (e.type === 'reply' || e.type === 'mention' ||
         e.type === 'sent' || e.type === 'peer')) {
       ev = e; break;
     }
   }
   /** @type {PendingMsg | null} */
   let pend = null;
-  for (const m of state.pending) if (m.agent === id) pend = m;   // last wins (chronological)
+  for (const m of state.pending) {
+    if (eventTouchesTarget(m.agent, id, members)) pend = m;   // last wins (chronological)
+  }
   if (ev && pend) return (Date.parse(pend.ts) || 0) >= (Date.parse(ev.ts) || 0) ? pend : ev;
   return ev || pend;
 }
@@ -64,12 +83,19 @@ export function newestMessage(id) {
 /** @param {Contact | Room} contact @returns {number} */
 export function lastActivityMs(contact) {
   const id = contact.id;
+  const members = projectChannelMemberSet(id);
   let ms = 0;
   for (let i = state.events.length - 1; i >= 0; i--) {
-    if (state.events[i].agent === id) { ms = Date.parse(state.events[i].ts) || 0; break; }
+    if (eventTouchesTarget(state.events[i].agent, id, members)) {
+      ms = Date.parse(state.events[i].ts) || 0;
+      break;
+    }
   }
   for (const m of state.pending) {
-    if (m.agent === id) { const t = Date.parse(m.ts) || 0; if (t > ms) ms = t; }
+    if (eventTouchesTarget(m.agent, id, members)) {
+      const t = Date.parse(m.ts) || 0;
+      if (t > ms) ms = t;
+    }
   }
   return ms;
 }
@@ -79,13 +105,20 @@ export function lastActivityMs(contact) {
 // loaded window. Drives the Focus floor ordering.
 /** @param {string} id @returns {number} */
 export function myLastSentMs(id) {
+  const members = projectChannelMemberSet(id);
   let ms = 0;
   for (let i = state.events.length - 1; i >= 0; i--) {
     const e = state.events[i];
-    if (e.agent === id && e.type === 'sent') { ms = Date.parse(e.ts) || 0; break; }
+    if (eventTouchesTarget(e.agent, id, members) && e.type === 'sent') {
+      ms = Date.parse(e.ts) || 0;
+      break;
+    }
   }
   for (const m of state.pending) {
-    if (m.agent === id) { const t = Date.parse(m.ts) || 0; if (t > ms) ms = t; }
+    if (eventTouchesTarget(m.agent, id, members)) {
+      const t = Date.parse(m.ts) || 0;
+      if (t > ms) ms = t;
+    }
   }
   return ms;
 }

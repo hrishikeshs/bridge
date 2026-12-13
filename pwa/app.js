@@ -34,7 +34,9 @@ import {
 // event log + outbox). The list module imports the rest; the spine only calls
 // markSeen (init / openThread / renderFeed). unreadCount rides into the list
 // module (updateUnreadTotals lives there now).
-import { markSeen, isDoubleTap, forwardText } from './messagemath.js';
+import {
+  markSeen, isDoubleTap, forwardText, projectChannelMemberSet, eventTouchesTarget,
+} from './messagemath.js';
 // #34: the conversation-fragment PNG export (selection UI lives here; the
 // canvas compositor and share-sheet handoff live in the module).
 import { exportSelectionPNG } from './export.js';
@@ -226,6 +228,7 @@ export const state = {
   wired: false,          // one-time listeners/intervals installed (init re-runs)
   hydrated: false,       // eventCache replayed into state once (init re-runs)
   routeReady: false,     // history baseline is established exactly once
+  openThreadRootId: null,// root event id of the open Slack-style reply thread sheet
 };
 
 /* Outbox: unsent/undelivered messages, persisted so they survive an app
@@ -243,6 +246,40 @@ loadPending();
 export function isRoomId(id) { return typeof id === 'string' && id.startsWith('room:'); }   // exported: context-gauge.js
 /** @param {string | null} id @returns {Room | null} */
 function roomById(id) { return state.rooms.find((r) => r.id === id) || null; }
+
+/** @param {string | null} roomId @returns {Contact[]} */
+function roomMemberContacts(roomId) {
+  const room = roomById(roomId);
+  if (!room) return [];
+  if (room.kind === 'project' && Array.isArray(room.members)) {
+    return room.members
+      .map((mid) => state.contacts.find((c) => c.id === mid))
+      .filter((c) => !!c);
+  }
+  return state.contacts.slice();
+}
+
+/** @param {string} text @param {Contact[]} members @returns {{all: boolean, contacts: Contact[]}} */
+function extractDraftMentions(text, members) {
+  const re = /(?:^|[\s(])@([A-Za-z0-9][A-Za-z0-9_-]{0,63})\b/g;
+  const byName = new Map(members.map((c) => [c.name.toLowerCase(), c]));
+  /** @type {Contact[]} */
+  const contacts = [];
+  const seen = new Set();
+  let m;
+  while ((m = re.exec(text || '')) !== null) {
+    const handle = m[1].toLowerCase();
+    if (handle === 'all' || handle === 'channel' || handle === 'here') {
+      return { all: true, contacts: members };
+    }
+    const c = byName.get(handle);
+    if (c && !seen.has(c.id)) {
+      seen.add(c.id);
+      contacts.push(c);
+    }
+  }
+  return { all: false, contacts };
+}
 
 // A thread target is legitimate if it's a known contact OR a known room. A
 // notification tap deep-links with contact="room:crew", so navigation must
@@ -646,7 +683,7 @@ function connectEvents() {
       }
       renderFeed();
       renderList();          // surface "typing…" in the contact's row preview
-      if (state.view === 'thread' && state.selected === event.agent) updateThreadHeader();
+      if (state.view === 'thread' && eventTouchesTarget(event.agent, state.selected)) updateThreadHeader();
       return;
     }
     const added = ingest(event);
@@ -660,7 +697,7 @@ function connectEvents() {
     if (state.view === 'thread') updateThreadHeader();
     updateAttentionBanner();
     maybeNotify(event);
-    if (added && state.view === 'thread' && event.agent === state.selected &&
+    if (added && state.view === 'thread' && eventTouchesTarget(event.agent, state.selected) &&
         (event.type === 'reply' || event.type === 'mention' || event.type === 'peer')) {
       $('message-announcer').textContent = (event.name || 'Agent') + ': ' +
         (plainPreview(event.text) || 'New message');
@@ -749,10 +786,13 @@ function updateAttentionBanner() {
   // The banner lives in the thread view; on the list, the row accent + preview
   // override carry the same signal, so keep it hidden there.
   if (state.view !== 'thread') { el.classList.add('hidden'); return; }
-  // the first unresolved attention that isn't the contact you're looking at
+  // the first unresolved attention that isn't already visible in the open thread/channel
   let target = null;
   for (const [id, ev] of state.attentions) {
-    if (id !== state.selected) { target = { id, name: ev.name }; break; }
+    if (!state.selected || !eventTouchesTarget(id, state.selected)) {
+      target = { id, name: ev.name };
+      break;
+    }
   }
   if (target) {
     el.textContent = '🔔 ' + (target.name || 'an agent') + ' needs your approval →';
@@ -884,6 +924,7 @@ function showMagnus() {
 function openThread(id) {
   const enteringThread = state.view !== 'thread' || state.selected !== id;
   exitSelectMode();          // #34: a selection never crosses threads
+  if (enteringThread) closeReplyThread();
   if (state.selected && state.selected !== id) clearAttachment();
   state.view = 'thread';
   state.selected = id;
@@ -909,6 +950,8 @@ function openThread(id) {
   // inflates the feed under the fold, so the landing holds instead of drifting.
   pinFeedBottom(true);
   restoreDraft();
+  updateChannelTargetBar();
+  hideMentionBar($('mention-bar'));
   state.quote = null;   // a quote is a reply to THIS thread; don't carry it across
   renderQuoteChip();
   wakeScreensaver();    // #19(b): a thread has no scenery — cancel the idle timer
@@ -995,6 +1038,7 @@ function closeTransientSurfaces() {
   closeActionSheet();
   closeForwardSheet();
   closeTermSheet();
+  closeReplyThread();
   closeMagnusSheets();
   closeModal($('settings-sheet'));
   closeCompactConfirm();
@@ -1073,16 +1117,23 @@ function humanizeAgo(s) {
 }
 
 export function updateThreadHeader() {   // exported: context-gauge.js doCompact() re-renders through it
-  // A room has no presence, health, or pane: fixed header "#crew · everyone",
-  // and no interrupt button (there is nothing to Escape).
+  // A room has no single pane: "#crew · everyone" or "#project · N live · names".
   if (isRoomId(state.selected)) {
     const r = roomById(state.selected);
     $('thread-name').textContent = (r && r.name) || '#crew';
-    if ($('thread-status').textContent !== 'everyone') $('thread-status').textContent = 'everyone';
+    let status = 'everyone';
+    if (r && r.kind === 'project') {
+      const members = roomMemberContacts(r.id);
+      const liveCount = members.filter((c) => c.status !== 'offline').length;
+      const names = members.map((c) => c.name).join(', ');
+      status = members.length ? `${liveCount} live · ${names}` : 'project channel';
+    }
+    if ($('thread-status').textContent !== status) $('thread-status').textContent = status;
     $('stop-btn').classList.add('hidden');
     $('term-btn').classList.add('hidden');
     $('thread-magnus-btn')?.classList.add('hidden');
     renderContextGauge(null);   // ── context gauge ── rooms have no bar
+    updateChannelTargetBar();
     return;
   }
   const c = state.contacts.find((x) => x.id === state.selected);
@@ -1095,6 +1146,7 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   $('term-btn').classList.toggle('hidden', offline);
   $('thread-magnus-btn')?.classList.toggle('hidden', !magnusAgentForContact(state.selected));
   renderContextGauge(c);   // ── context gauge ── ≥70% only; enabled iff idle
+  updateChannelTargetBar();
 }
 
 /** @param {Contact | undefined} contact @returns {string} */
@@ -1138,11 +1190,20 @@ export function contactNeedsAttention(contact) {
 /* ---------- feed ---------- */
 
 function visibleEvents() {
-  return state.events.filter((e) => e.agent === state.selected);
+  if (!state.selected) return [];
+  const members = projectChannelMemberSet(state.selected);
+  return state.events.filter((e) => eventTouchesTarget(e.agent, state.selected, members));
 }
 
 function visiblePending() {
-  return state.pending.filter((m) => m.agent === state.selected);
+  if (!state.selected) return [];
+  const members = projectChannelMemberSet(state.selected);
+  return state.pending.filter((m) => eventTouchesTarget(m.agent, state.selected, members));
+}
+
+/** @param {BridgeEvent} e @returns {boolean} */
+function isThreadableEvent(e) {
+  return e.type === 'sent' || e.type === 'reply' || e.type === 'mention' || e.type === 'peer';
 }
 
 function renderFeed() {
@@ -1151,14 +1212,41 @@ function renderFeed() {
   const stick = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
   feed.innerHTML = '';
   const all = visibleEvents();
+  const allPending = visiblePending();
+  /** @type {Map<number, BridgeEvent>} */
+  const byId = new Map();
+  for (const e of all) {
+    if (e.id != null) byId.set(e.id, e);
+  }
+  /** @type {Map<number, Array<BridgeEvent | PendingMsg>>} */
+  const repliesByRoot = new Map();
+  for (const e of all) {
+    if (e.thread_id && e.thread_id > 0 && byId.has(e.thread_id) && isThreadableEvent(e)) {
+      const list = repliesByRoot.get(e.thread_id) || [];
+      list.push(e);
+      repliesByRoot.set(e.thread_id, list);
+    }
+  }
+  for (const m of allPending) {
+    if (m.threadId && m.threadId > 0 && byId.has(m.threadId)) {
+      const list = repliesByRoot.get(m.threadId) || [];
+      list.push(m);
+      repliesByRoot.set(m.threadId, list);
+    }
+  }
+  const mainAll = all.filter((e) => !(e.thread_id && e.thread_id > 0 &&
+    !e.also_channel && byId.has(e.thread_id) && isThreadableEvent(e)));
+  const mainPending = allPending.filter((m) => !(m.threadId && m.threadId > 0 &&
+    !m.alsoChannel && byId.has(m.threadId)));
+
   // resolveAttentions walks the FULL thread: a prompt's resolver (approve /
   // clear / a superseding attention) can land many events after it, past the
   // top edge of the window, and the card must still collapse.
   const resolutions = resolveAttentions(all);   // attn event id -> resolution
   // The DOM, though, only carries the newest slice — a 400-message thread paints
   // its tail instantly. Older events wait behind a "show earlier" row at the top.
-  const events = all.slice(-state.feedWindow);
-  if (events.length < all.length) feed.appendChild(showEarlierButton(all.length - events.length));
+  const events = mainAll.slice(-state.feedWindow);
+  if (events.length < mainAll.length) feed.appendChild(showEarlierButton(mainAll.length - events.length));
   let lastDay = '';   // day separators compute over the rendered window only
   for (const event of events) {
     const day = (event.ts || '').slice(0, 10);   // group by calendar day
@@ -1180,12 +1268,31 @@ function renderFeed() {
       res = { kind: 'cleared', ts: null };
     }
     feed.appendChild(renderEvent(event, res));
+    if (event.thread_id && event.thread_id > 0 && event.also_channel && byId.has(event.thread_id)) {
+      feed.appendChild(renderAlsoChannelTag(event));
+    }
+    const threadReplies = event.id != null ? repliesByRoot.get(event.id) : null;
+    if (threadReplies && threadReplies.length) {
+      feed.appendChild(renderThreadSummaryPill(event, threadReplies));
+    }
   }
-  for (const msg of visiblePending()) feed.appendChild(renderPending(msg));
+  for (const msg of mainPending) {
+    feed.appendChild(renderPending(msg));
+    if (msg.threadId && msg.threadId > 0 && msg.alsoChannel && byId.has(msg.threadId)) {
+      const tag = document.createElement('button');
+      tag.type = 'button';
+      tag.className = 'also-channel-tag from-sent';
+      tag.textContent = '↪ replied in thread →';
+      const rootId = msg.threadId;
+      tag.onclick = () => openReplyThread(rootId);
+      feed.appendChild(tag);
+    }
+  }
   const now = Date.now();
+  const members = projectChannelMemberSet(state.selected);
   for (const [id, until] of state.typing) {
     if (until < now) continue;
-    if (state.selected !== id) continue;
+    if (!eventTouchesTarget(id, state.selected, members)) continue;
     const contact = state.contacts.find((c) => c.id === id);
     if (contactNeedsAttention(contact)) continue;
     feed.appendChild(typingBubble(contactName(id) || 'contact'));
@@ -1201,6 +1308,44 @@ function renderFeed() {
   // Photos are a 1:1 feature in v1 — the room upload path has no fan-out, so a
   // photo to #crew would stick queued. Disable the attach button in a room.
   /** @type {HTMLButtonElement} */ ($('attach-btn')).disabled = isRoomId(state.selected);
+  updateChannelTargetBar();
+  if (state.openThreadRootId != null && !$('reply-thread-sheet')?.classList.contains('hidden')) {
+    renderReplyThread();
+  }
+}
+
+/** @param {BridgeEvent} event @returns {HTMLElement} */
+function renderAlsoChannelTag(event) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'also-channel-tag' + (event.type === 'sent' ? ' from-sent' : '');
+  btn.textContent = '↪ replied in thread →';
+  const rootId = event.thread_id || 0;
+  btn.onclick = () => openReplyThread(rootId);
+  return btn;
+}
+
+/** @param {BridgeEvent} rootEvent @param {Array<BridgeEvent | PendingMsg>} replies @returns {HTMLElement} */
+function renderThreadSummaryPill(rootEvent, replies) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'thread-summary-pill' + (rootEvent.type === 'sent' ? ' from-sent' : '');
+  const count = replies.length;
+  const last = replies[replies.length - 1];
+  const lastIsSent = /** @type {any} */ (last).type === 'sent' || /** @type {any} */ (last).mstate !== undefined;
+  const lastAuthor = lastIsSent ? 'you' : (last.name || 'agent');
+  const countEl = document.createElement('span');
+  countEl.textContent = '💬 ' + count + (count === 1 ? ' reply' : ' replies');
+  btn.appendChild(countEl);
+  const meta = document.createElement('span');
+  meta.className = 'thread-summary-meta';
+  const ts = localTime(last.ts);
+  meta.textContent = '· ' + lastAuthor + (ts ? ' · ' + ts : '') + ' →';
+  btn.appendChild(meta);
+  btn.onclick = () => {
+    if (rootEvent.id != null) openReplyThread(rootEvent.id);
+  };
+  return btn;
 }
 
 /* The "↑ show earlier" row at the top of a windowed feed. Widening the window
@@ -1265,13 +1410,27 @@ function renderEvent(event, resolution) {
   const el = document.createElement('div');
   if (event.type === 'sent') {
     el.className = 'msg sent';
-    el.appendChild(who('you → ' + (event.name || '?')));
+    let toLabel = event.name || '?';
+    if (Array.isArray(event.mentions) && event.mentions.length && !event.mentions.includes('all')) {
+      toLabel += ' (' + event.mentions.map((n) => '@' + n).join(', ') + ')';
+    }
+    el.appendChild(who('you → ' + toLabel));
     if (event.quote_name || event.quote_excerpt) {
       el.appendChild(quoteInset(event.quote_name, event.quote_excerpt));
     }
     el.appendChild(richText(event.text));
     appendStamp(el, event.ts);
-    attachSelect(el, event.id);   // #34: your own messages export too
+    if (event.id != null) {
+      attachBubbleActions(el, {
+        id: event.id,
+        agentId: event.agent,
+        name: 'you',
+        type: event.type,
+        text: event.text || '',
+        threadId: event.thread_id || 0,
+      });
+      attachSelect(el, event.id);   // #34: your own messages export too
+    }
   } else if (event.type === 'reply') {
     return replyBubbles(event, 'msg reply', who(event.name || '?'));
   } else if (event.type === 'mention') {
@@ -1336,7 +1495,14 @@ function replyBubbles(event, cls, whoEl) {
   const parts = splitPleasing(event.text || '');
   // Long-press metadata for the action sheet: the whole event is the reaction
   // target (its id), and the pressed part's own text seeds a quote.
-  const meta = (text) => ({ id: event.id, name: event.name || 'agent', type: event.type, text });
+  const meta = (text) => ({
+    id: event.id,
+    agentId: event.agent,
+    name: event.name || 'agent',
+    type: event.type,
+    text,
+    threadId: event.thread_id || 0,
+  });
   if (parts.length <= 1) {
     const el = document.createElement('div');
     el.className = cls;
@@ -1410,21 +1576,29 @@ function renderPending(msg) {
 function resolveAttentions(events) {
   /** @type {Map<number, {kind:string, ts:string|null, key?:string}>} */
   const res = new Map();
-  let open = null;   // the currently-unresolved attention, if any
+  /** @type {Map<string, BridgeEvent>} */
+  const openByAgent = new Map();   // per-agent open attention so multi-agent channels don't clobber
   for (const e of events) {
+    const key = e.agent || '';
     if (e.type === 'attention') {
-      if (open) res.set(open.id, { kind: 'cleared', ts: e.ts });   // superseded
-      open = e;
+      const prev = openByAgent.get(key);
+      if (prev && prev.id != null) res.set(prev.id, { kind: 'cleared', ts: e.ts || null });
+      openByAgent.set(key, e);
     } else if (e.type === 'approved') {
-      // #17: keep the answered key (the 'approved' event's text — "1"/"3"/"esc",
-      // per Emit in httpapi.go) so the collapsed card can show what was tapped
-      // when re-expanded. Additive field; existing consumers ignore it.
-      if (open) { res.set(open.id, { kind: 'approved', ts: e.ts, key: e.text }); open = null; }
+      const prev = openByAgent.get(key);
+      if (prev && prev.id != null) {
+        res.set(prev.id, { kind: 'approved', ts: e.ts || null, key: e.text });
+        openByAgent.delete(key);
+      }
     } else if (e.type === 'attention-clear') {
-      if (open) { res.set(open.id, { kind: 'cleared', ts: e.ts }); open = null; }
+      const prev = openByAgent.get(key);
+      if (prev && prev.id != null) {
+        res.set(prev.id, { kind: 'cleared', ts: e.ts || null });
+        openByAgent.delete(key);
+      }
     }
   }
-  return res;   // `open` (if set) is the one live card — deliberately not added
+  return res;
 }
 
 /* An attention event. Live → the full tappable approval card. Resolved →
@@ -1664,7 +1838,11 @@ function restoreDraft() {
 input.addEventListener('input', () => {
   try { localStorage.setItem(draftKey(), input.value); } catch (_) { /* keep the live draft */ }
   autogrow();
+  updateChannelTargetBar();
+  updateMentionBarFor(input, $('mention-bar'));
 });
+input.addEventListener('click', () => updateMentionBarFor(input, $('mention-bar')));
+input.addEventListener('keyup', () => updateMentionBarFor(input, $('mention-bar')));
 
 const coarsePointer = matchMedia('(pointer: coarse)').matches;
 input.addEventListener('keydown', (e) => {
@@ -1780,6 +1958,8 @@ function sendMessage() {
   try { localStorage.removeItem(draftKey()); } catch (_) { /* cleared in memory */ }
   clearAttachment();
   autogrow();
+  hideMentionBar($('mention-bar'));
+  updateChannelTargetBar();
   requestNotifyPermission();
   state.guidance = null;   // whatever this message was, the No has its answer
   state.quote = null;      // the chip is consumed; the quote now rides on the msg
@@ -1800,6 +1980,302 @@ function outboundTooLong(text) {
 }
 
 $('send-btn').addEventListener('click', sendMessage);
+
+/* ---------- @-mention autocomplete & channel target bar ---------- */
+
+/** @param {HTMLTextAreaElement} textarea @returns {{query: string, start: number, end: number} | null} */
+function activeMentionMatch(textarea) {
+  if (!textarea) return null;
+  const cursor = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : textarea.value.length;
+  const before = textarea.value.slice(0, cursor);
+  const m = before.match(/(?:^|[\s(])@([A-Za-z0-9_-]*)$/);
+  if (!m) return null;
+  const atPos = before.lastIndexOf('@');
+  if (atPos < 0) return null;
+  return { query: m[1].toLowerCase(), start: atPos, end: cursor };
+}
+
+/** @param {HTMLElement | null} barEl */
+function hideMentionBar(barEl) {
+  if (!barEl) return;
+  barEl.classList.add('hidden');
+  barEl.innerHTML = '';
+}
+
+/** @param {HTMLTextAreaElement} textarea @param {HTMLElement | null} barEl */
+function updateMentionBarFor(textarea, barEl) {
+  if (!barEl || !textarea || state.view !== 'thread' || !isRoomId(state.selected)) {
+    hideMentionBar(barEl);
+    return;
+  }
+  const match = activeMentionMatch(textarea);
+  if (!match) {
+    hideMentionBar(barEl);
+    return;
+  }
+  const members = roomMemberContacts(state.selected);
+  const q = match.query;
+  const matched = members
+    .filter((c) => c.name.toLowerCase().includes(q))
+    .sort((a, b) => {
+      const ap = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+      const bp = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      const al = a.status !== 'offline' ? 0 : 1;
+      const bl = b.status !== 'offline' ? 0 : 1;
+      if (al !== bl) return al - bl;
+      return a.name.localeCompare(b.name);
+    });
+  /** @type {Array<{handle: string, live: boolean, meta: string}>} */
+  const items = matched.map((c) => ({
+    handle: c.name,
+    live: c.status !== 'offline',
+    meta: c.provider || (c.status !== 'offline' ? 'live' : 'offline'),
+  }));
+  if (members.length > 1 && 'all'.startsWith(q)) {
+    items.push({ handle: 'all', live: true, meta: `all ${members.length}` });
+  }
+  if (!items.length) {
+    hideMentionBar(barEl);
+    return;
+  }
+  barEl.innerHTML = '';
+  for (const item of items) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'mention-chip';
+    chip.setAttribute('role', 'option');
+    chip.dataset.mention = item.handle;
+    const dot = document.createElement('span');
+    dot.className = 'mention-chip-dot' + (item.live ? ' live' : '');
+    chip.appendChild(dot);
+    const label = document.createElement('span');
+    label.textContent = '@' + item.handle;
+    chip.appendChild(label);
+    if (item.meta) {
+      const meta = document.createElement('span');
+      meta.className = 'mention-chip-meta';
+      meta.textContent = item.meta;
+      chip.appendChild(meta);
+    }
+    chip.addEventListener('mousedown', (e) => e.preventDefault());
+    chip.addEventListener('click', () => {
+      insertMentionToken(textarea, barEl, match.start, match.end, item.handle);
+    });
+    barEl.appendChild(chip);
+  }
+  barEl.classList.remove('hidden');
+}
+
+/** @param {HTMLTextAreaElement} textarea @param {HTMLElement | null} barEl @param {number} start @param {number} end @param {string} handle */
+function insertMentionToken(textarea, barEl, start, end, handle) {
+  const token = '@' + handle + ' ';
+  textarea.value = textarea.value.slice(0, start) + token + textarea.value.slice(end);
+  const pos = start + token.length;
+  textarea.selectionStart = pos;
+  textarea.selectionEnd = pos;
+  if (textarea === input) {
+    try { localStorage.setItem(draftKey(), input.value); } catch (_) { /* ignore */ }
+    autogrow();
+    updateChannelTargetBar();
+  } else {
+    autogrowThreadInput();
+  }
+  hideMentionBar(barEl);
+  textarea.focus();
+}
+
+function updateChannelTargetBar() {
+  const bar = $('channel-target-bar');
+  const label = $('channel-target-label');
+  if (!bar || !label) return;
+  if (state.view !== 'thread' || !isRoomId(state.selected)) {
+    bar.classList.add('hidden');
+    hideMentionBar($('mention-bar'));
+    return;
+  }
+  bar.classList.remove('hidden');
+  const room = roomById(state.selected);
+  const members = roomMemberContacts(state.selected);
+  const liveCount = members.filter((c) => c.status !== 'offline').length;
+  const parsed = extractDraftMentions(input.value, members);
+  if (!parsed.all && parsed.contacts.length > 0) {
+    bar.classList.add('targeted');
+    const targetText = 'To: ' + parsed.contacts.map((c) => '@' + c.name).join(', ') + ' only';
+    if (label.textContent !== targetText) label.textContent = targetText;
+  } else {
+    bar.classList.remove('targeted');
+    const roomName = (room && room.name) || '#crew';
+    const allText = room && room.kind === 'project'
+      ? `To: all ${liveCount > 0 ? liveCount + ' live' : members.length} in ${roomName}`
+      : `To: everyone in ${roomName}`;
+    if (label.textContent !== allText) label.textContent = allText;
+  }
+}
+
+$('channel-mention-btn')?.addEventListener('click', () => {
+  if (!isRoomId(state.selected)) return;
+  const cursor = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
+  const before = input.value.slice(0, cursor);
+  const after = input.value.slice(cursor);
+  const needsSpace = before.length > 0 && !/\s$/.test(before);
+  const insert = (needsSpace ? ' ' : '') + '@';
+  input.value = before + insert + after;
+  const nextPos = before.length + insert.length;
+  input.selectionStart = nextPos;
+  input.selectionEnd = nextPos;
+  autogrow();
+  input.focus();
+  updateMentionBarFor(input, $('mention-bar'));
+});
+
+/* ---------- Slack-style reply thread sheet ---------- */
+
+const threadInput = /** @type {HTMLTextAreaElement | null} */ ($('thread-reply-input'));
+
+function autogrowThreadInput() {
+  if (!threadInput) return;
+  threadInput.style.height = 'auto';
+  threadInput.style.height = Math.min(threadInput.scrollHeight, 120) + 'px';
+}
+
+/** @param {number} rootId */
+function openReplyThread(rootId) {
+  if (!rootId) return;
+  state.openThreadRootId = rootId;
+  const alsoChk = /** @type {HTMLInputElement | null} */ ($('thread-also-channel'));
+  if (alsoChk) alsoChk.checked = false;
+  hideMentionBar($('thread-mention-bar'));
+  renderReplyThread();
+  openModal($('reply-thread-sheet'), threadInput || $('reply-thread-close'));
+}
+
+function closeReplyThread() {
+  state.openThreadRootId = null;
+  hideMentionBar($('thread-mention-bar'));
+  const sheet = $('reply-thread-sheet');
+  if (sheet && !sheet.classList.contains('hidden')) closeModal(sheet);
+}
+
+function renderReplyThread() {
+  const rootId = state.openThreadRootId;
+  const body = $('reply-thread-body');
+  if (!rootId || !body) return;
+  const all = visibleEvents();
+  const root = all.find((e) => e.id === rootId) || state.events.find((e) => e.id === rootId);
+  const replies = all.filter((e) => e.thread_id === rootId && isThreadableEvent(e));
+  const pendingReplies = visiblePending().filter((m) => m.threadId === rootId);
+  const totalCount = replies.length + pendingReplies.length;
+
+  const tName = threadName(state.selected) || 'conversation';
+  $('reply-thread-title').textContent = 'Thread in ' + tName;
+  $('reply-thread-subtitle').textContent = totalCount === 0
+    ? 'Start a focused sub-thread'
+    : totalCount + (totalCount === 1 ? ' reply' : ' replies');
+
+  const alsoRow = $('thread-also-channel-row');
+  const alsoLbl = $('thread-also-channel-label');
+  if (alsoRow && alsoLbl) {
+    const inRoom = isRoomId(state.selected);
+    alsoRow.classList.toggle('hidden', !inRoom);
+    if (inRoom) alsoLbl.textContent = 'Also send to ' + tName;
+  }
+
+  body.innerHTML = '';
+  if (root) {
+    body.appendChild(renderEvent(root));
+  }
+  const divider = document.createElement('div');
+  divider.className = 'reply-thread-divider';
+  divider.textContent = totalCount === 0
+    ? 'Replies stay tucked under this message'
+    : totalCount + (totalCount === 1 ? ' reply' : ' replies');
+  body.appendChild(divider);
+
+  for (const r of replies) {
+    body.appendChild(renderEvent(r));
+  }
+  for (const m of pendingReplies) {
+    body.appendChild(renderPending(m));
+  }
+  const now = Date.now();
+  const participantIds = new Set();
+  if (root && root.agent && !isRoomId(root.agent)) participantIds.add(root.agent);
+  for (const r of replies) {
+    if (r.agent && !isRoomId(r.agent)) participantIds.add(r.agent);
+  }
+  for (const [id, until] of state.typing) {
+    if (until < now) continue;
+    if (!participantIds.has(id) && state.selected !== id) continue;
+    const contact = state.contacts.find((c) => c.id === id);
+    if (contactNeedsAttention(contact)) continue;
+    body.appendChild(typingBubble(contactName(id) || 'contact'));
+  }
+  body.scrollTop = body.scrollHeight;
+}
+
+function sendThreadReply() {
+  if (!threadInput || !state.selected || !state.openThreadRootId) return;
+  const body = threadInput.value.trim();
+  if (!body) return;
+  if (outboundTooLong(body)) {
+    flashToast('Reply is over 4,000 bytes — shorten it before sending');
+    threadInput.focus();
+    return;
+  }
+  const alsoChk = /** @type {HTMLInputElement | null} */ ($('thread-also-channel'));
+  const alsoChannel = isRoomId(state.selected) && !!(alsoChk && alsoChk.checked);
+  /** @type {PendingMsg} */
+  const msg = {
+    clientId: crypto.randomUUID(),
+    agent: state.selected,
+    name: threadName(state.selected) || '?',
+    text: body,
+    image: null,
+    quote: null,
+    threadId: state.openThreadRootId,
+    alsoChannel,
+    ts: new Date().toISOString(),
+    mstate: 'sending',
+    inflight: false,
+  };
+  state.pending.push(msg);
+  if (!savePending()) {
+    state.pending.pop();
+    flashToast('Couldn’t save a retry copy — reply kept in composer');
+    threadInput.focus();
+    return;
+  }
+  threadInput.value = '';
+  autogrowThreadInput();
+  hideMentionBar($('thread-mention-bar'));
+  renderFeed();
+  if (!state.connected) {
+    msg.mstate = 'queued';
+    savePending();
+    renderFeed();
+    return;
+  }
+  deliver(msg);
+}
+
+if (threadInput) {
+  threadInput.addEventListener('input', () => {
+    autogrowThreadInput();
+    updateMentionBarFor(threadInput, $('thread-mention-bar'));
+  });
+  threadInput.addEventListener('click', () => updateMentionBarFor(threadInput, $('thread-mention-bar')));
+  threadInput.addEventListener('keyup', () => updateMentionBarFor(threadInput, $('thread-mention-bar')));
+  threadInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !coarsePointer) {
+      e.preventDefault();
+      sendThreadReply();
+    }
+  });
+}
+$('thread-reply-send')?.addEventListener('click', sendThreadReply);
+$('reply-thread-close')?.addEventListener('click', closeReplyThread);
+$('reply-thread-backdrop')?.addEventListener('click', closeReplyThread);
 
 /* ---------- quoting & reactions ----------
 
@@ -1856,7 +2332,7 @@ let actionOpenedAt = 0;
 /** @type {{id:number, t:number, x:number, y:number} | null} */
 let lastTap = null;   // the previous clean tap — the double-tap detector's memory
 
-/** @typedef {{id:number, name:string, type?:string, text:string}} BubbleMeta */
+/** @typedef {{id:number, agentId?:string, name:string, type?:string, text:string, threadId?:number}} BubbleMeta */
 /** @param {HTMLElement} el @param {BubbleMeta} meta */
 function attachBubbleActions(el, meta) {
   el.addEventListener('touchstart', (e) => {
@@ -1893,11 +2369,7 @@ function attachBubbleActions(el, meta) {
     const now = { id: meta.id, t: Date.now(), x: at.x, y: at.y };
     if (lastTap && lastTap.id === meta.id && isDoubleTap(lastTap, now)) {
       lastTap = null;
-      // ghostGuard: this open happens ON a touchend, and iOS synthesizes the
-      // tap's click right after (touch-action: manipulation removes the 300ms
-      // delay), hit-testing into the sheet that now sits under the finger — it
-      // would press whichever reaction button it lands on. Long-press never had
-      // this (a >500ms hold suppresses the click), so only this path arms it.
+      if (meta.type === 'sent') return;
       openActionSheet(meta, at, 'react', true);
       return;
     }
@@ -1915,7 +2387,7 @@ function attachBubbleActions(el, meta) {
     openActionSheet(meta, { x: e.clientX, y: e.clientY }, 'menu');
   });
   el.addEventListener('dblclick', (e) => {
-    if (state.selecting) return;   // #34
+    if (state.selecting || meta.type === 'sent') return;   // #34
     openActionSheet(meta, { x: e.clientX, y: e.clientY }, 'react');
   });
 }
@@ -1943,11 +2415,18 @@ function openActionSheet(meta, at, mode, ghostGuard) {
   reactions.innerHTML = '';
   const menuMode = mode === 'menu';
   $('action-quote').classList.toggle('hidden', !menuMode);
+  $('action-thread')?.classList.toggle('hidden', !menuMode);
   $('action-copy').classList.toggle('hidden', !menuMode);
   $('action-forward').classList.toggle('hidden', !menuMode);
   $('action-select').classList.toggle('hidden', !menuMode);
   if (menuMode) {
     $('action-quote').onclick = armed(() => { setQuote(meta); closeActionSheet(); });
+    if ($('action-thread')) {
+      $('action-thread').onclick = armed(() => {
+        closeActionSheet();
+        openReplyThread(meta.threadId || meta.id);
+      });
+    }
     $('action-copy').onclick = armed(() => { copyBubbleText(meta.text); closeActionSheet(); });
     $('action-forward').onclick = armed(() => { closeActionSheet(); openForwardSheet(meta); });
     $('action-select').onclick = armed(() => { closeActionSheet(); enterSelectMode(meta.id); });
@@ -2389,7 +2868,7 @@ $('action-sheet').addEventListener('click', (e) => {
   closeActionSheet();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { closeActionSheet(); closeForwardSheet(); closeTermSheet(); }
+  if (e.key === 'Escape') { closeActionSheet(); closeForwardSheet(); closeTermSheet(); closeReplyThread(); }
 });
 
 /* Send an emoji reaction. The badge itself arrives via the daemon's echoed
@@ -2478,12 +2957,13 @@ async function deliver(msg) {
   msg.mstate = 'sending';
   savePending();
   renderFeed();
-  /** @type {{agent:string, text:string, client_id:string, image?:string, quote?:Quote}} */
+  /** @type {{agent:string, text:string, client_id:string, image?:string, quote?:Quote, thread_id?:number, also_channel?:boolean}} */
   const payload = { agent: msg.agent, text: msg.text, client_id: msg.clientId };
   if (msg.image) payload.image = msg.image;
-  // Quote rides on /api/send only (the upload path ignores it). Sent from
-  // deliver() — not sendMessage — so a queued reply keeps its quote on retry.
+  // Quote & thread fields ride on /api/send only (the upload path ignores them).
   if (msg.quote && !msg.image) payload.quote = msg.quote;
+  if (msg.threadId && !msg.image) payload.thread_id = msg.threadId;
+  if (msg.alsoChannel && !msg.image) payload.also_channel = true;
   const res = await api(msg.image ? '/api/upload' : '/api/send', payload);
   msg.inflight = false;
   if (res && res.ok) {
@@ -2537,7 +3017,9 @@ function savePending() {
     localStorage.setItem('outbox', JSON.stringify(
       state.pending.filter((m) => m.mstate !== 'sent').map((m) => ({
         clientId: m.clientId, agent: m.agent, name: m.name, text: m.text,
-        image: m.image || null, quote: m.quote || null, ts: m.ts, mstate: m.mstate,
+        image: m.image || null, quote: m.quote || null,
+        threadId: m.threadId || 0, alsoChannel: !!m.alsoChannel,
+        ts: m.ts, mstate: m.mstate,
       }))));
     return true;
   } catch (e) {

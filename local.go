@@ -307,14 +307,12 @@ func handleLocalSend(w http.ResponseWriter, r *http.Request) {
 
 	if req.To == "" {
 		audit("agent-send", senderName+": "+req.Text, "local")
-		Emit("reply", senderID, senderName, req.Text)
+		emitEvent(Event{
+			Type: "reply", Agent: senderID, Name: senderName, Text: req.Text,
+			ThreadID: contactActiveThread(senderID),
+		})
 		notifyPush(senderName, req.Text, "msg-"+senderID, senderID)
 		dispatchPluginEvent("reply.out", registry.Resolve(senderID), map[string]any{"text": req.Text})
-		// AIM auto-responder: the instant an agent reaches out to the phone,
-		// hand back the human's away line (if any) so it lands in the agent's
-		// own transcript at that moment — runSend prints it as "away message
-		// from Hrishi: …". The phone byline is unchanged; only this response
-		// carries it, so nothing new becomes a thread bubble.
 		resp := map[string]any{"ok": true}
 		if away := myStatus(); away != "" {
 			resp["user_away"] = away
@@ -323,28 +321,29 @@ func handleLocalSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Party line: `bridge send --to '#crew'` fans out to every OTHER registered
-	// contact (never echoing the sender). The room thread wears the AUTHOR — a
-	// "peer" keyed to the room id, not to any one recipient — and a closed phone
-	// rings for crew traffic, mirroring the agent->phone push in the no-to branch
-	// above. A durably-queued fan-out IS success, so queued:true is the only
-	// signal when every other member is offline.
-	if isRoomTarget(req.To) {
-		// The crew's cooldown rule (rooms.go): one post per agent per human
-		// turn. Refused sends are audited and carry a detail line the CLI
-		// prints, so the agent understands the room, not the daemon, is closed.
-		if !roomAgentMaySpeak(roomCrewID, senderID) {
-			audit("room-cooldown", senderName, "local")
+	// Room / Project Channel (`bridge send --to '#crew'` or `--to '#options-whisper'`):
+	if room, okRoom := resolveRoom(req.To); okRoom {
+		if !roomAgentMaySpeak(room.ID, senderID) {
+			audit("room-cooldown", senderName+" in "+room.Name, "local")
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{
 				"error":  "cooldown",
-				"detail": "party-line cooldown: you've spoken since the last human message — #crew reopens when a human speaks",
+				"detail": "party-line cooldown: you've spoken since the last human message — " + room.Name + " reopens when a human speaks",
 			})
 			return
 		}
-		anyLive := fanoutRoom(senderName, "bridge", req.Text, senderID)
-		audit("switchboard-room", senderName+": "+req.Text, "local")
-		Emit("peer", roomCrewID, senderName, req.Text)
-		notifyPush(senderName+" in "+roomCrewName, req.Text, "msg-"+roomCrewID, roomCrewID)
+		members := roomContacts(room)
+		mentioned, mentionNames, mentionAll := extractRoomMentions(req.Text, members)
+		targets := members
+		if len(mentioned) > 0 && !mentionAll {
+			targets = mentioned
+		}
+		anyLive := fanoutContacts(targets, senderName, "bridge", room.Name, req.Text, senderID, contactActiveThread(senderID))
+		audit("switchboard-room", senderName+" in "+room.Name+": "+req.Text, "local")
+		emitEvent(Event{
+			Type: "peer", Agent: room.ID, Name: senderName, Text: req.Text,
+			ThreadID: contactActiveThread(senderID), Mentions: mentionNames,
+		})
+		notifyPush(senderName+" in "+room.Name, req.Text, "msg-"+room.ID, room.ID)
 		resp := map[string]any{"ok": true}
 		if !anyLive {
 			resp["queued"] = true
