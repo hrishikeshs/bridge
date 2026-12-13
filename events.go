@@ -54,6 +54,10 @@ type Event struct {
 	ThreadID    int64    `json:"thread_id,omitempty"`
 	AlsoChannel bool     `json:"also_channel,omitempty"`
 	Mentions    []string `json:"mentions,omitempty"`
+	// RuleID / RulePattern identify the learned project rule on "auto-approved"
+	// events so the phone can offer an inline 1-tap Revoke button.
+	RuleID      string `json:"rule_id,omitempty"`
+	RulePattern string `json:"rule_pattern,omitempty"`
 }
 
 var (
@@ -133,6 +137,29 @@ func threadContextQuote(threadID int64) (string, string) {
 		}
 	}
 	return sanitizeExcerpt(author, quoteMaxNameRunes), sanitizeExcerpt(ev.Text, quoteMaxExcerptRunes)
+}
+
+// latestOpenAttentionSnapshot returns the full prompt snapshot from the most
+// recent unresolved "attention" event for agentID (or "" if none is open).
+// Note: events is stored newest-first (events[0] is newest).
+func latestOpenAttentionSnapshot(agentID string) string {
+	if agentID == "" {
+		return ""
+	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	for _, ev := range events {
+		if ev.Agent != agentID {
+			continue
+		}
+		if ev.Type == "approved" || ev.Type == "attention-clear" || ev.Type == "auto-approved" {
+			return ""
+		}
+		if ev.Type == "attention" {
+			return ev.Text
+		}
+	}
+	return ""
 }
 
 // sseClient is one connected /api/events subscriber; frames are queued on ch.
@@ -234,6 +261,9 @@ func emitEventOnce(ev Event) (Event, bool) {
 		compactHistoryLocked()
 		historyWriteMu.Unlock()
 		eventsMu.Unlock()
+		if ev.Type == "reply" || ev.Type == "sent" {
+			resetAutoApproveStreak(ev.Agent)
+		}
 		broadcast(frameFor(ev))
 		return ev, true
 	}
@@ -250,6 +280,9 @@ func emitEventOnce(ev Event) (Event, bool) {
 	appendHistory(ev)
 	historyWriteMu.Unlock()
 
+	if ev.Type == "reply" || ev.Type == "sent" {
+		resetAutoApproveStreak(ev.Agent)
+	}
 	broadcast(frameFor(ev))
 	return ev, true
 }

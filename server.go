@@ -101,6 +101,7 @@ func runServe(port int) error {
 	loadMyStatus() // restore the human's away line (the AIM auto-responder text)
 	loadTails()    // restore per-contact tail offsets so a restart resumes, not skips (4b)
 	loadMagnusIntents()
+	loadAutoApprove()
 
 	daemonStartUnix = timeNowUnix() // exposed on /api/status; anchors the wake watchdog
 
@@ -214,6 +215,10 @@ func route(w http.ResponseWriter, r *http.Request) {
 		handleReact(w, r, id)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/approve":
 		handleApprove(w, r, id)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/auto-approve":
+		handleAutoApproveGet(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/auto-approve":
+		handleAutoApprovePost(w, r, id)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v2/approve":
 		handleSemanticApprove(w, r, id)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/compact":

@@ -354,10 +354,20 @@ func promptSignature(pane string) string {
 		if strings.HasPrefix(low, "would you like to") ||
 			strings.HasPrefix(low, "requesting permission for:") ||
 			strings.HasPrefix(low, "accessing workspace:") ||
-			strings.HasPrefix(low, "do you want to") ||
 			strings.HasPrefix(low, "do you trust") ||
 			toolCallRe.MatchString(strings.TrimSpace(strings.TrimLeft(trimmed, "⏺ "))) {
 			start = i
+			break
+		}
+		if strings.HasPrefix(low, "do you want to") {
+			start = i
+			for k := i - 1; k >= 0 && k >= i-5; k-- {
+				kt := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(lines[k]), "⏺ "))
+				if toolCallRe.MatchString(kt) || wantsToRunRe.MatchString(strings.TrimSpace(lines[k])) {
+					start = k
+					break
+				}
+			}
 			break
 		}
 	}
@@ -388,6 +398,13 @@ func raiseOrRefreshPrompt(c *Contact, snapshot string) {
 	if isApprovedPromptSuppressed(c.ID, sig) {
 		return
 	}
+	if tryAutoApprovePrompt(c, snapshot, caption, sig) {
+		return
+	}
+	raiseManualPrompt(c, snapshot, caption, sig)
+}
+
+func raiseManualPrompt(c *Contact, snapshot, caption, sig string) {
 	switch registry.MarkPrompt(c.ID, sig) {
 	case promptRaised, promptRefreshed:
 		Emit("attention", c.ID, c.Name, snapshot)

@@ -22,7 +22,7 @@
 
 'use strict';
 
-import { $, state, renderList, openModal, closeModal } from './app.js';
+import { $, state, renderList, openModal, closeModal, boundedJSON, api } from './app.js';
 import {
   THEMES, THEME_INFO, currentTheme, setTheme,
   WALLPAPERS, WALLPAPER_NAMES, currentWallpaper, setWallpaper,
@@ -108,13 +108,158 @@ async function saveMyStatus(text) {
   } catch (e) { /* offline — the daemon keeps its last value; a later edit retries */ }
 }
 
+/** @type {{enabled: boolean, rules: AutoApproveRule[]}} */
+let lastAutoApproveState = { enabled: true, rules: [] };
+
 export function openSettings() {
   renderThemeOptions();
   renderWallpaperOptions();
   renderPaletteSun();
   renderNotifState();
+  renderAutoApproveSettings(lastAutoApproveState);
+  void refreshAutoApproveSettings();
   /** @type {HTMLInputElement} */ ($('mystatus-input')).value = state.myStatus || '';
   openModal($('settings-sheet'), $('settings-close'));
+}
+
+async function refreshAutoApproveSettings() {
+  const res = await boundedJSON('/api/auto-approve');
+  if (!res || !res.response || !res.response.ok || !res.data) return;
+  lastAutoApproveState = {
+    enabled: res.data.enabled !== false,
+    rules: Array.isArray(res.data.rules) ? res.data.rules : [],
+  };
+  syncRevokedRuleSet(lastAutoApproveState.rules);
+  if (!$('settings-sheet').classList.contains('hidden')) {
+    renderAutoApproveSettings(lastAutoApproveState);
+  }
+}
+
+/** @param {AutoApproveRule[]} rules */
+function syncRevokedRuleSet(rules) {
+  if (!state.revokedRuleIds) state.revokedRuleIds = new Set();
+  for (const r of rules) {
+    if (!r.enabled) state.revokedRuleIds.add(r.id);
+    else state.revokedRuleIds.delete(r.id);
+  }
+}
+
+/** @param {any} payload */
+async function mutateAutoApprove(payload) {
+  const res = await api('/api/auto-approve', payload);
+  if (!res || !res.ok) return;
+  const data = await res.json().catch(() => null);
+  if (!data) return;
+  lastAutoApproveState = {
+    enabled: data.enabled !== false,
+    rules: Array.isArray(data.rules) ? data.rules : [],
+  };
+  syncRevokedRuleSet(lastAutoApproveState.rules);
+  renderAutoApproveSettings(lastAutoApproveState);
+}
+
+/** @param {{enabled: boolean, rules: AutoApproveRule[]}} snap */
+function renderAutoApproveSettings(snap) {
+  const box = $('autoapprove-settings');
+  if (!box) return;
+  box.innerHTML = '';
+
+  const on = snap.enabled !== false;
+  const master = document.createElement('button');
+  master.type = 'button';
+  master.id = 'autoapprove-master-toggle';
+  master.className = 'sheet-row toggle-row';
+  master.setAttribute('role', 'switch');
+  master.setAttribute('aria-checked', on ? 'true' : 'false');
+
+  const lbl = document.createElement('span');
+  lbl.className = 'toggle-label';
+  lbl.textContent = 'Auto-approve learned safe prompts';
+
+  const sw = document.createElement('span');
+  sw.className = on ? 'toggle on' : 'toggle';
+  const knob = document.createElement('span');
+  knob.className = 'toggle-knob';
+  sw.appendChild(knob);
+
+  master.appendChild(lbl);
+  master.appendChild(sw);
+  master.onclick = () => {
+    void mutateAutoApprove({ action: 'set_enabled', enabled: !on });
+  };
+  box.appendChild(master);
+
+  const hint = document.createElement('div');
+  hint.className = 'aa-settings-hint';
+  hint.textContent = 'Learns safe read/test commands per project after 2 approvals (never destructive, network, or chained shell commands).';
+  box.appendChild(hint);
+
+  const rules = Array.isArray(snap.rules) ? snap.rules : [];
+  if (!rules.length) {
+    const empty = document.createElement('div');
+    empty.className = 'aa-settings-hint aa-empty';
+    empty.textContent = 'No learned rules yet.';
+    box.appendChild(empty);
+    return;
+  }
+
+  const list = document.createElement('div');
+  list.className = 'aa-rule-list';
+  for (const r of rules) {
+    const row = document.createElement('div');
+    row.className = 'aa-rule-row' + (r.enabled ? '' : ' paused');
+
+    const info = document.createElement('div');
+    info.className = 'aa-rule-info';
+    const pat = document.createElement('span');
+    pat.className = 'aa-rule-pattern';
+    pat.textContent = r.label || r.pattern;
+    const meta = document.createElement('span');
+    meta.className = 'aa-rule-meta';
+    meta.textContent = (r.project_name || 'project') + ' · ' + (r.auto_count || 0) + '× auto' +
+      (r.enabled ? '' : ' · paused');
+    info.appendChild(pat);
+    info.appendChild(meta);
+    row.appendChild(info);
+
+    const actions = document.createElement('div');
+    actions.className = 'aa-rule-actions';
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'aa-rule-btn';
+    toggleBtn.dataset.aaToggle = r.id;
+    toggleBtn.textContent = r.enabled ? 'Pause' : 'Resume';
+    toggleBtn.onclick = () => {
+      void mutateAutoApprove({ action: 'toggle_rule', rule_id: r.id });
+    };
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'aa-rule-btn';
+    delBtn.dataset.aaDelete = r.id;
+    delBtn.setAttribute('aria-label', 'Delete rule ' + (r.label || r.pattern));
+    delBtn.textContent = '✕';
+    delBtn.onclick = () => {
+      void mutateAutoApprove({ action: 'delete_rule', rule_id: r.id });
+    };
+
+    actions.appendChild(toggleBtn);
+    actions.appendChild(delBtn);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.id = 'autoapprove-clear-btn';
+  clearBtn.className = 'aa-clear-btn';
+  clearBtn.textContent = 'Clear all learned rules';
+  clearBtn.onclick = () => {
+    void mutateAutoApprove({ action: 'clear_all' });
+  };
+  box.appendChild(clearBtn);
 }
 
 function renderWallpaperOptions() {

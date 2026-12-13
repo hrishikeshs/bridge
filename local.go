@@ -97,6 +97,7 @@ func handleLocal(w http.ResponseWriter, r *http.Request) {
 		handleTransportAck(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/local/lockdown":
 		revokeAllDevices()
+		clearAllAutoApprove()
 		audit("lockdown", "revoke-all + shutdown", "local")
 		pluginOff.Store(true) // no plugin runs again this process (docs/plugins.md)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

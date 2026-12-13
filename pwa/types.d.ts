@@ -65,7 +65,7 @@ interface BridgeEvent {
   id?: number;
   type:
     | 'reply' | 'mention' | 'sent' | 'peer' | 'connected'
-    | 'attention' | 'attention-clear' | 'approved' | 'compacted'
+    | 'attention' | 'attention-clear' | 'approved' | 'auto-approved' | 'compacted'
     | 'mystatus' | 'reaction' | 'status' | 'typing' | 'paper'
     | 'interrupted' | 'agent-status' | 'plugin';
   agent: string;
@@ -85,6 +85,9 @@ interface BridgeEvent {
   also_channel?: boolean;
   /** Resolved @-mentioned agent names (or "all") on room messages. */
   mentions?: string[];
+  /** Learned auto-approve rule id & label on 'auto-approved' events. */
+  rule_id?: string;
+  rule_pattern?: string;
   /** Transient typing lifecycle. Absent means a legacy six-second pulse. */
   active?: boolean;
 }
@@ -157,8 +160,26 @@ interface State {
   routeReady: boolean;
   /** Root Event.ID of the currently open Slack-style reply thread drawer, or null. */
   openThreadRootId?: number | null;
+  /** Rule IDs revoked inline from feed chips during this session. */
+  revokedRuleIds?: Set<string>;
   /** Set true after the first /api/status; gates the "Mac was asleep" banner. */
   wakeSeenOnce?: boolean;
+}
+
+interface AutoApproveRule {
+  id: string;
+  project_dir: string;
+  project_name: string;
+  kind: 'cmd' | 'tool' | string;
+  pattern: string;
+  label: string;
+  approvals: number;
+  threshold: number;
+  auto_count: number;
+  enabled: boolean;
+  graduated: boolean;
+  created_at: string;
+  last_used_at?: string;
 }
 
 /* ---------- Mobile Magnus Phase 1 read-model contract ---------- */

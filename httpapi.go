@@ -470,6 +470,7 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Agent string `json:"agent"`
 		Key   string `json:"key"`
+		Learn bool   `json:"learn"`
 	}
 	_ = json.Unmarshal(data, &req)
 
@@ -493,6 +494,10 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	semantic := remoteUsesSemanticProtocol(c.ID)
+	snap := latestOpenAttentionSnapshot(c.ID)
+	if snap == "" && !semantic {
+		snap = transportFor(c).Capture(c)
+	}
 	var deliverErr error
 	if semantic {
 		deliverErr = deliverLegacySemanticApproval(c, req.Key)
@@ -503,6 +508,10 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 		audit("approve-failed", deliverErr.Error(), id)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": deliverErr.Error()})
 		return
+	}
+	var learnedRule *AutoApproveRule
+	if req.Key == "1" || req.Key == "2" {
+		learnedRule = recordApprovedPrompt(c, snap, req.Learn)
 	}
 	// A terminal/v1 approval is complete once its whitelisted key has been
 	// acknowledged by the transport. Clear the authoritative prompt state now,
@@ -522,6 +531,10 @@ func handleApprove(w http.ResponseWriter, r *http.Request, id string) {
 	// Semantic approvals stay open until the provider sends approval_resolved.
 	// That event owns SetPrompt(false), attention-clear, and push replacement;
 	// transport acknowledgement alone is not provider resolution.
+	if learnedRule != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "learned_rule": learnedRule})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

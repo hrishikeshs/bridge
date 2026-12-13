@@ -229,6 +229,7 @@ export const state = {
   hydrated: false,       // eventCache replayed into state once (init re-runs)
   routeReady: false,     // history baseline is established exactly once
   openThreadRootId: null,// root event id of the open Slack-style reply thread sheet
+  revokedRuleIds: new Set(), // rule ids revoked inline from feed chips this session
 };
 
 /* Outbox: unsent/undelivered messages, persisted so they survive an app
@@ -747,7 +748,7 @@ function ingest(event) {
     state.attentions.set(event.agent, event);
     const c = state.contacts.find((x) => x.id === event.agent);
     if (c) c.attention = true;
-  } else if (event.type === 'attention-clear' || event.type === 'approved') {
+  } else if (event.type === 'attention-clear' || event.type === 'approved' || event.type === 'auto-approved') {
     state.attentions.delete(event.agent);
     const c = state.contacts.find((x) => x.id === event.agent);
     if (c) c.attention = false;
@@ -1407,6 +1408,7 @@ function contactName(id) {
 /** @param {BridgeEvent} event @param {{kind:string, ts:string|null, key?:string}} [resolution] @returns {Node} */
 function renderEvent(event, resolution) {
   if (event.type === 'attention') return attentionCard(event, resolution);
+  if (event.type === 'auto-approved') return renderAutoApprovedChip(event);
   const el = document.createElement('div');
   if (event.type === 'sent') {
     el.className = 'msg sent';
@@ -1590,7 +1592,7 @@ function resolveAttentions(events) {
         res.set(prev.id, { kind: 'approved', ts: e.ts || null, key: e.text });
         openByAgent.delete(key);
       }
-    } else if (e.type === 'attention-clear') {
+    } else if (e.type === 'attention-clear' || e.type === 'auto-approved') {
       const prev = openByAgent.get(key);
       if (prev && prev.id != null) {
         res.set(prev.id, { kind: 'cleared', ts: e.ts || null });
@@ -1626,8 +1628,300 @@ function attentionCard(event, resolution) {
     el.appendChild(who((event.name || '?') + ' needs your attention'));
     el.appendChild(promptExcerpt(event.text));
     el.appendChild(approveKeys(event));
+    const learnLabel = previewSafePromptPattern(event.text);
+    const opts = promptOptions(event.text);
+    const hasYes1 = opts.some((o) => o.key === '1' && !o.deny && /^1\.\s*yes\b/i.test(o.label));
+    if (learnLabel && hasYes1) {
+      const learnBtn = document.createElement('button');
+      learnBtn.type = 'button';
+      learnBtn.className = 'autoapprove-learn-btn';
+      learnBtn.textContent = '⚡ Approve & always allow “' + learnLabel + '”';
+      learnBtn.onclick = () => approve(event.agent, '1', true);
+      el.appendChild(learnBtn);
+    }
   }
   return el;
+}
+
+/** @param {BridgeEvent} event @returns {HTMLElement} */
+function renderAutoApprovedChip(event) {
+  const row = document.createElement('div');
+  row.className = 'msg auto-approved-chip';
+
+  const main = document.createElement('div');
+  main.className = 'auto-approved-main';
+
+  const badge = document.createElement('span');
+  badge.className = 'auto-approved-badge';
+  badge.textContent = '⚡ Auto-approved';
+  main.appendChild(badge);
+
+  const detail = document.createElement('span');
+  detail.className = 'auto-approved-text';
+  detail.textContent = (event.name ? event.name + ': ' : '') +
+    (event.text || event.rule_pattern || 'safe prompt');
+  main.appendChild(detail);
+
+  if (event.rule_pattern && event.rule_pattern !== event.text) {
+    const rule = document.createElement('span');
+    rule.className = 'auto-approved-rule';
+    rule.textContent = '(' + event.rule_pattern + ')';
+    main.appendChild(rule);
+  }
+  row.appendChild(main);
+
+  if (event.rule_id) {
+    const ruleId = event.rule_id;
+    const isRevoked = !!(state.revokedRuleIds && state.revokedRuleIds.has(ruleId));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'auto-approved-revoke';
+    btn.disabled = isRevoked;
+    btn.textContent = isRevoked ? 'Revoked' : 'Revoke';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const res = await api('/api/auto-approve', { action: 'revoke_rule', rule_id: ruleId });
+      if (res && res.ok) {
+        if (!state.revokedRuleIds) state.revokedRuleIds = new Set();
+        state.revokedRuleIds.add(ruleId);
+        renderFeed();
+        flashToast('Revoked auto-approve for “' + (event.rule_pattern || 'rule') + '”');
+      } else {
+        btn.disabled = false;
+        flashToast('Couldn’t revoke rule');
+      }
+    };
+    row.appendChild(btn);
+  }
+  return row;
+}
+
+/* Client-side preview of the daemon's safe-command/tool classifier so a live
+   attention card can offer a 1-tap "⚡ Approve & always allow <pattern>" button
+   only for prompts the daemon is willing to graduate. The daemon re-validates
+   authoritatively on POST /api/approve { learn: true }. */
+/** @param {string} [snapshot] @returns {string | null} */
+function previewSafePromptPattern(snapshot) {
+  if (!snapshot) return null;
+  const raw = snapshot.replace(/\r\n/g, '\n').split('\n');
+  let end = raw.length;
+  while (end > 0 && raw[end - 1].trim() === '') end--;
+  const lines = raw.slice(Math.max(0, end - 26), end);
+  if (!lines.length) return null;
+
+  const lowAll = lines.join('\n').toLowerCase();
+  if (lowAll.includes('accessing workspace:') || lowAll.includes('do you trust') || lowAll.includes('yes, i trust')) {
+    return null;
+  }
+
+  let opt1Idx = -1;
+  let opt1Body = '';
+  let lastNum = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*(?:[❯›>]\s*)?([1-4])\.\s*(.+?)\s*$/);
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (n <= lastNum) { opt1Idx = -1; opt1Body = ''; }
+    lastNum = n;
+    if (n === 1) { opt1Idx = i; opt1Body = m[2].trim(); }
+  }
+  if (opt1Idx <= 0 || !/^yes\b/i.test(opt1Body)) return null;
+
+  let endIdx = opt1Idx;
+  while (endIdx > 0) {
+    const t = lines[endIdx - 1].trim();
+    const low = t.toLowerCase();
+    if (!t || low === 'do you want to proceed?' || low === 'run this command?' ||
+        low.startsWith('do you want to ') || low.endsWith('requires approval')) {
+      endIdx--;
+      continue;
+    }
+    break;
+  }
+  if (endIdx <= 0) return null;
+
+  for (let i = endIdx - 1; i >= 0; i--) {
+    if (lines[i].toLowerCase().includes('requesting permission for:')) {
+      const full = lines.slice(i + 1, endIdx).map((s) => s.trim()).filter(Boolean).join(' ');
+      return classifySafeCommandPreview(full);
+    }
+  }
+  for (let i = endIdx - 1; i >= 0; i--) {
+    const t = lines[i].trim();
+    if (t.startsWith('$ ')) {
+      const parts = [t.slice(2).trim()];
+      for (let j = i + 1; j < endIdx; j++) {
+        const cont = lines[j].trim();
+        if (cont) parts.push(cont);
+      }
+      return classifySafeCommandPreview(parts.join(' '));
+    }
+  }
+  for (let i = endIdx - 1; i >= 0; i--) {
+    const t = lines[i].trim();
+    const m = t.match(/^[⏺\s]*([A-Z][A-Za-z0-9_]*)\((.*)$/);
+    if (!m) continue;
+    const toolName = m[1];
+    const parts = [m[2]];
+    for (let j = i + 1; j < endIdx; j++) {
+      const cont = lines[j].trim();
+      if (cont && !cont.startsWith('⎿')) parts.push(cont);
+    }
+    const joined = parts.join(' ').trim();
+    if (!joined.endsWith(')')) return null;
+    const inner = joined.slice(0, -1).trim();
+    if (toolName === 'Bash') return classifySafeCommandPreview(inner);
+    if (['Read', 'Grep', 'Glob', 'LS', 'View'].includes(toolName) && !hasSensitiveTokenPreview(inner)) {
+      return toolName + ' tool';
+    }
+    return null;
+  }
+  for (let i = endIdx - 1; i >= 0; i--) {
+    const m = lines[i].trim().match(/\bwants to run:\s*(.+)$/i);
+    if (m) {
+      const parts = [m[1].trim()];
+      for (let j = i + 1; j < endIdx; j++) {
+        const cont = lines[j].trim();
+        if (cont) parts.push(cont);
+      }
+      return classifySafeCommandPreview(parts.join(' '));
+    }
+  }
+  return null;
+}
+
+/** @param {string} s @returns {boolean} */
+function hasSensitiveTokenPreview(s) {
+  if (!s) return false;
+  const low = s.toLowerCase();
+  const segs = low.split(/[\/\\:=,]+/);
+  for (const seg of segs) {
+    if (seg === '..' || seg === '.env' || seg.startsWith('.env.') ||
+        seg === '.ssh' || seg === '.aws' || seg === '.gnupg' || seg === '.kube' ||
+        seg === '.bridge' || seg === '.netrc' || seg === '.npmrc' || seg === '.pypirc' ||
+        seg === 'id_rsa' || seg === 'id_ed25519') return true;
+  }
+  return /\/etc\/passwd|\/etc\/shadow|credential|private_key|api_key|apikey|secret|password/.test(low);
+}
+
+/** @param {string} raw @returns {string | null} */
+function classifySafeCommandPreview(raw) {
+  const cmd = (raw || '').trim();
+  if (!cmd || cmd.length > 300) return null;
+  const tokens = [];
+  let cur = '';
+  let inSingle = false, inDouble = false, hasChars = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (ch === '`') return null;
+    if (ch === '$' && !inSingle && (cmd[i + 1] === '(' || cmd[i + 1] === '{')) return null;
+    if (inSingle) {
+      if (ch === "'") inSingle = false; else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < cmd.length) { cur += cmd[++i]; continue; }
+      if (ch === '"') inDouble = false; else cur += ch;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; hasChars = true; continue; }
+    if (ch === '"') { inDouble = true; hasChars = true; continue; }
+    if (ch === '\\') { if (i + 1 >= cmd.length) return null; cur += cmd[++i]; hasChars = true; continue; }
+    if (';|&><()'.includes(ch)) return null;
+    if (ch === ' ' || ch === '\t') {
+      if (hasChars) { tokens.push(cur); cur = ''; hasChars = false; }
+      continue;
+    }
+    cur += ch;
+    hasChars = true;
+  }
+  if (inSingle || inDouble) return null;
+  if (hasChars) tokens.push(cur);
+  if (!tokens.length) return null;
+
+  const blockedEnv = new Set([
+    'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
+    'PATH', 'HOME', 'BASH_ENV', 'ENV', 'ZDOTDIR', 'GIT_SSH_COMMAND', 'GIT_ASKPASS',
+    'SSH_AUTH_SOCK', 'NODE_OPTIONS', 'PYTHONPATH', 'PYTHONSTARTUP', 'RUBYOPT', 'PERL5OPT',
+  ]);
+  let idx = 0;
+  while (idx < tokens.length) {
+    const em = tokens[idx].match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
+    if (!em) break;
+    if (blockedEnv.has(em[1]) || hasSensitiveTokenPreview(em[2])) return null;
+    idx++;
+  }
+  if (idx >= tokens.length) return null;
+  const binTok = tokens[idx];
+  if (binTok.startsWith('.') || binTok.includes('..')) return null;
+  const bin = binTok.split('/').pop() || '';
+  const args = tokens.slice(idx + 1);
+  for (const a of args) {
+    if (hasSensitiveTokenPreview(a)) return null;
+    const la = a.toLowerCase();
+    if (['-c', '--eval', '-exec', '-execdir', '-ok', '-delete'].includes(la)) return null;
+  }
+
+  if (bin === 'git') {
+    let si = 0;
+    while (si < args.length) {
+      if (args[si] === '-C') { if (si + 1 >= args.length || hasSensitiveTokenPreview(args[si + 1])) return null; si += 2; continue; }
+      if (args[si] === '--no-pager' || args[si] === '-p') { si++; continue; }
+      break;
+    }
+    const sub = args[si];
+    if (!sub) return null;
+    if (['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'grep', 'describe', 'shortlog'].includes(sub)) {
+      return 'git ' + sub;
+    }
+    if (sub === 'worktree' && args[si + 1] === 'list') return 'git worktree list';
+    if (sub === 'branch' && args.slice(si + 1).every((r) => ['--show-current', '-a', '-l', '--list', '-v', '-vv'].includes(r))) {
+      return 'git branch';
+    }
+    return null;
+  }
+  if (bin === 'go') {
+    const sub = args[0];
+    if (['test', 'vet', 'build', 'list', 'version', 'env', 'doc', 'fmt'].includes(sub) &&
+        !args.slice(1).some((a) => a === '-exec' || a.startsWith('-exec='))) {
+      return 'go ' + sub;
+    }
+    return null;
+  }
+  if (bin === 'node') {
+    if (args[0] === '--test' && !args.some((a) => ['-e', '--eval', '-p', '--print'].includes(a))) return 'node --test';
+    return null;
+  }
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(bin)) {
+    if (args[0] === 'test') return bin + ' test';
+    if (args[0] === 'run' && ['test', 'lint', 'typecheck', 'check', 'build'].includes(args[1])) {
+      return bin + ' run ' + args[1];
+    }
+    return null;
+  }
+  if (bin === 'cargo' && ['test', 'check', 'clippy'].includes(args[0])) return 'cargo ' + args[0];
+  if (bin === 'make') {
+    const targets = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '-C') { if (i + 1 >= args.length) return null; i++; continue; }
+      if (args[i].startsWith('-')) continue;
+      if (!['test', 'check', 'compile', 'checkdoc', 'lint', 'vet'].includes(args[i])) return null;
+      targets.push(args[i]);
+    }
+    return targets.length ? 'make ' + targets[0] : null;
+  }
+  if (bin === 'tsc' && args.includes('--noEmit')) return 'tsc --noEmit';
+  if (bin === 'pytest' && !args.some((a) => a.startsWith('--pastebin'))) return 'pytest';
+  if (bin === 'ruff' && (args[0] === 'check' || (args[0] === 'format' && args.includes('--check')))) return 'ruff ' + args[0];
+  if (['mypy', 'eslint', 'shellcheck'].includes(bin)) return bin;
+  if (bin === 'sed' && !args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='))) return 'sed';
+  if (bin === 'find' && !args.some((a) => ['-exec', '-execdir', '-ok', '-okdir', '-delete'].includes(a.toLowerCase()))) return 'find';
+  if (['ls', 'pwd', 'whoami', 'uname', 'date', 'wc', 'head', 'tail', 'cat', 'stat', 'file',
+       'which', 'echo', 'printf', 'rg', 'grep', 'du', 'df', 'ps', 'jq', 'diff', 'sort',
+       'uniq', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'shasum', 'sha256sum', 'md5'].includes(bin)) {
+    return bin;
+  }
+  return null;
 }
 
 /* ── feature #17: re-expand a resolved prompt ───────────────────────────────
@@ -3038,9 +3332,21 @@ function loadPending() {
   }));
 }
 
-/** @param {string} agent @param {string} key */
-async function approve(agent, key) {
-  await api('/api/approve', { agent, key });
+/** @param {string} agent @param {string} key @param {boolean} [learn] */
+async function approve(agent, key, learn) {
+  const payload = learn ? { agent, key, learn: true } : { agent, key };
+  const res = await api('/api/approve', payload);
+  if (res && res.ok) {
+    const data = await res.json().catch(() => null);
+    if (data && data.learned_rule && (data.learned_rule.label || data.learned_rule.pattern)) {
+      if (data.learned_rule.id && state.revokedRuleIds) {
+        state.revokedRuleIds.delete(data.learned_rule.id);
+      }
+      const pat = data.learned_rule.label || data.learned_rule.pattern;
+      const proj = data.learned_rule.project_name || 'this project';
+      flashToast('⚡ Auto-approving “' + pat + '” in ' + proj);
+    }
+  }
 }
 
 /* ---------- notifications (best-effort; no-op where unsupported) ----------
