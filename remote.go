@@ -179,6 +179,7 @@ func remoteDeleteLeaseLocked(token string) {
 			delete(remoteLeaseByContact, cid)
 		}
 	}
+	magnusDropLeaseLocked(token)
 }
 
 // remoteRemoveParkedLocked drops the parked delivery with id from a lease's

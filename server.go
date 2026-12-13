@@ -193,6 +193,10 @@ func route(w http.ResponseWriter, r *http.Request) {
 		handleEvents(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/status":
 		handleStatus(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/magnus":
+		handleMagnusStatus(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/magnus/reviews/"):
+		handleMagnusReview(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/screen":
 		handleScreen(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/mystatus":
