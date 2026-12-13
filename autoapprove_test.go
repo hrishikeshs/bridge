@@ -166,6 +166,10 @@ func TestAutoApproveSafetyClassifierRejectsSmugglingEnvPathsSymlinksAndMutatingF
 			snap: "⏺ Bash(git diff --output=internal/clobber.patch)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No",
 		},
 		{
+			name: "git grep --open-files-in-pager external program execution",
+			snap: "⏺ Bash(git grep --open-files-in-pager=sh needle .)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No",
+		},
+		{
 			name: "git diff --ext-diff execution",
 			snap: "⏺ Bash(git diff --ext-diff)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No",
 		},

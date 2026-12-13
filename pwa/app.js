@@ -1960,13 +1960,31 @@ function classifySafeCommandPreview(raw, projDir) {
     const rest = args.slice(si + 1);
     if (!sub) return null;
     if (['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'grep', 'describe', 'shortlog'].includes(sub)) {
+      const allowedGitFlags = new Set([
+        '-s', '--short', '-b', '--branch', '--porcelain', '--porcelain=v1', '--porcelain=v2',
+        '-u', '-uno', '-unormal', '-uall', '--untracked-files', '--ignored', '--stat', '--numstat',
+        '--shortstat', '--name-only', '--name-status', '--summary', '--check', '--cached', '--staged',
+        '--no-color', '--color=never', '--oneline', '--graph', '--decorate', '--all', '-p', '-w',
+        '-q', '--quiet', '-v', '-r', '-d', '-t', '-c', '-m', '-l', '--long', '--abbrev-commit',
+        '--verify', '--abbrev-ref', '--show-toplevel', '--is-inside-work-tree', '--others',
+        '--modified', '--deleted', '--exclude-standard', '--full-name', '-n', '-i', '-F', '-E',
+        '-P', '-L', '-h', '-H', '-I', '--line-number', '--ignore-case', '--fixed-strings',
+        '--files-with-matches', '--count', '--untracked', '--tags', '--always', '--dirty',
+        '--exact-match', '-e', '-A', '-B', '-C',
+      ]);
+      let afterDD = false;
       for (const r of rest) {
-        if (r === '--') continue;
+        if (!afterDD && r === '--') { afterDD = true; continue; }
         if (r.startsWith(':(')) return null;
-        const lr = r.toLowerCase();
-        if (lr.startsWith('-o') || lr === '--output' || lr.startsWith('--output=') ||
-            lr === '--ext-diff' || lr === '--textconv' || lr === '--no-index' ||
-            lr.startsWith('--git-dir') || lr.startsWith('--work-tree') || lr.startsWith('--exec')) return null;
+        if (!afterDD && r.startsWith('-')) {
+          const okFlag = (sub === 'ls-files' && r === '-o') ||
+            allowedGitFlags.has(r) ||
+            /^-(?:n|U)?\d+$/.test(r) ||
+            /^--(max-count|unified|pretty|format|since|until|author|grep|abbrev)=/.test(r);
+          if (!okFlag) return null;
+          continue;
+        }
+        if (afterDD && !isPreviewPathInsideProject(projDir, r)) return null;
         if ((r.startsWith('/') || r.startsWith('~') || r.startsWith('.')) && !isPreviewPathInsideProject(projDir, r)) return null;
       }
       return 'git ' + sub;

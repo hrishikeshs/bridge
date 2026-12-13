@@ -1162,8 +1162,13 @@ func classifySafeShellCommandInProject(raw, projRoot, baseDir string) (string, b
 	if projRoot == "" {
 		return "", false
 	}
+	if resolvedRoot, ok := resolvePathWithExistingAncestor(projRoot); ok {
+		projRoot = resolvedRoot
+	}
 	if baseDir == "" {
 		baseDir = projRoot
+	} else if resolvedBase, ok := resolvePathWithExistingAncestor(baseDir); ok {
+		baseDir = resolvedBase
 	}
 	cmd := strings.TrimSpace(raw)
 	if cmd == "" || len(cmd) > 300 {
@@ -1316,7 +1321,50 @@ func hasOnlyShortFlags(arg, allowedChars string) bool {
 	return true
 }
 
-func validateGitArgInProject(projRoot, baseDir, arg string, afterDoubleDash bool) bool {
+var allowedGitFlags = map[string]bool{
+	"-s": true, "--short": true, "-b": true, "--branch": true, "--porcelain": true,
+	"--porcelain=v1": true, "--porcelain=v2": true, "-u": true, "-uno": true,
+	"-unormal": true, "-uall": true, "--untracked-files": true, "--ignored": true,
+	"--stat": true, "--numstat": true, "--shortstat": true, "--name-only": true,
+	"--name-status": true, "--summary": true, "--check": true, "--cached": true,
+	"--staged": true, "--no-color": true, "--color=never": true, "--oneline": true,
+	"--graph": true, "--decorate": true, "--all": true, "-p": true, "-w": true,
+	"-q": true, "--quiet": true, "-v": true, "-r": true, "-d": true, "-t": true,
+	"-c": true, "-m": true, "-l": true, "--long": true, "--abbrev-commit": true,
+	"--verify": true, "--abbrev-ref": true, "--show-toplevel": true,
+	"--is-inside-work-tree": true, "--others": true, "--modified": true,
+	"--deleted": true, "--exclude-standard": true, "--full-name": true,
+	"-n": true, "-i": true, "-F": true, "-E": true, "-P": true, "-L": true,
+	"-h": true, "-H": true, "-I": true, "--line-number": true, "--ignore-case": true,
+	"--fixed-strings": true, "--files-with-matches": true, "--count": true,
+	"--untracked": true, "--tags": true, "--always": true, "--dirty": true,
+	"--exact-match": true, "-e": true, "-A": true, "-B": true, "-C": true,
+}
+
+var gitDigitsFlagRe = regexp.MustCompile(`^-(?:n|U)?\d+$`)
+
+func isAllowedGitFlag(sub, arg string) bool {
+	if sub != "ls-files" && arg == "-o" {
+		return false
+	}
+	if sub == "ls-files" && arg == "-o" {
+		return true
+	}
+	if allowedGitFlags[arg] || gitDigitsFlagRe.MatchString(arg) {
+		return true
+	}
+	for _, pfx := range []string{
+		"--max-count=", "--unified=", "--pretty=", "--format=",
+		"--since=", "--until=", "--author=", "--grep=", "--abbrev=",
+	} {
+		if strings.HasPrefix(arg, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGitArgInProject(sub, projRoot, baseDir, arg string, afterDoubleDash bool) bool {
 	if arg == "" || strings.HasPrefix(arg, ":(") {
 		return false
 	}
@@ -1324,15 +1372,7 @@ func validateGitArgInProject(projRoot, baseDir, arg string, afterDoubleDash bool
 		return isGlobOrPathInsideProject(projRoot, baseDir, arg)
 	}
 	if strings.HasPrefix(arg, "-") {
-		low := strings.ToLower(arg)
-		if low == "-o" || strings.HasPrefix(low, "-o") ||
-			low == "--output" || strings.HasPrefix(low, "--output=") ||
-			low == "--ext-diff" || low == "--textconv" || low == "--no-index" ||
-			strings.HasPrefix(low, "--git-dir") || strings.HasPrefix(low, "--work-tree") ||
-			strings.HasPrefix(low, "--exec") {
-			return false
-		}
-		return true
+		return isAllowedGitFlag(sub, arg)
 	}
 	// Commit:path syntax like "HEAD:internal/foo.go"
 	if colon := strings.Index(arg, ":"); colon >= 0 {
@@ -1390,7 +1430,7 @@ func deriveSafeCommandPatternInProject(bin string, args []string, projRoot, base
 					afterDD = true
 					continue
 				}
-				if !validateGitArgInProject(projRoot, baseDir, r, afterDD) {
+				if !validateGitArgInProject(sub, projRoot, baseDir, r, afterDD) {
 					return "", false
 				}
 			}

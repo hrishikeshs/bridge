@@ -247,6 +247,7 @@ test('client preview rejects env/path bypasses, mutating flags, and out-of-proje
     '⏺ Bash(go env -w GOPROXY=https://evil.example)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
     '⏺ Bash(go fmt ./...)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
     '⏺ Bash(git diff --output=out.patch)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
+    '⏺ Bash(git grep --open-files-in-pager=sh needle .)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
     '⏺ Bash(sort -o a.txt a.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
     '⏺ Bash(find . -fprint out.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
     '⏺ Read(/Users/hrishi/Documents/unrelated.txt)\n\nDo you want to proceed?\n ❯ 1. Yes\n   2. No',
