@@ -774,6 +774,14 @@ function renderAgentSection(root, heading, agents, emptyText) {
   root.appendChild(sec);
 }
 
+/** @param {MagnusAgent} agent @returns {'cap' | 'connecting' | null} */
+function unbridgedReason(agent) {
+  if (!isActiveAgent(agent)) return null;
+  if (agent.bridge_contact_id && isValidTarget(agent.bridge_contact_id)) return null;
+  const bridgedActive = magnus.snapshot.agents.filter((a) => isActiveAgent(a) && !!a.bridge_contact_id).length;
+  return bridgedActive >= 8 ? 'cap' : 'connecting';
+}
+
 /** @param {MagnusAgent} agent */
 function makeAgentCard(agent) {
   const card = document.createElement('div');
@@ -832,6 +840,19 @@ function makeAgentCard(agent) {
     attn.className = 'magnus-tag magnus-tag-attn';
     attn.textContent = `! ${agent.attention_count}`;
     top.appendChild(attn);
+  }
+
+  const unbridged = unbridgedReason(agent);
+  if (unbridged === 'cap') {
+    const capTag = document.createElement('span');
+    capTag.className = 'magnus-tag';
+    capTag.textContent = '8-agent cap';
+    top.appendChild(capTag);
+  } else if (unbridged === 'connecting') {
+    const connTag = document.createElement('span');
+    connTag.className = 'magnus-tag';
+    connTag.textContent = 'connecting…';
+    top.appendChild(connTag);
   }
 
   main.appendChild(top);
@@ -1146,6 +1167,13 @@ function openAgentSheet(agent) {
       navigateToThread(targetId);
     });
     body.appendChild(chatBtn);
+  } else if (!canChat && isActiveAgent(agent)) {
+    const note = document.createElement('p');
+    note.className = 'magnus-detail-note';
+    note.textContent = unbridgedReason(agent) === 'cap'
+      ? 'Active in Emacs, but Bridge’s 8-agent remote transport cap is full — archive an active agent to connect chat.'
+      : 'Starting up — waiting for Magnus to capture the provider session ID…';
+    body.appendChild(note);
   }
 
   // Phase 2 safe allowlisted lifecycle actions.

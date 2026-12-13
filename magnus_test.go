@@ -313,3 +313,96 @@ func TestMagnusRoutesRequireLocalAndPairedDeviceAuthentication(t *testing.T) {
 		t.Fatalf("paired API = %d %s", authed.Code, authed.Body.String())
 	}
 }
+
+func TestMagnusZeroAgentEmacsLeaseStaysAvailableAndSupersedes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldRegistry := registry
+	registry = &Registry{contacts: map[string]*Contact{}, mailbox: map[string][]MailMessage{}, flushing: map[string]bool{}}
+	magnusMu.Lock()
+	magnusView = magnusProjection{}
+	magnusMu.Unlock()
+	var createdLeases []string
+	t.Cleanup(func() {
+		remoteMu.Lock()
+		for _, tok := range createdLeases {
+			remoteDeleteLeaseLocked(tok)
+		}
+		remoteMu.Unlock()
+		magnusMu.Lock()
+		magnusView = magnusProjection{}
+		magnusMu.Unlock()
+		registry = oldRegistry
+	})
+
+	// Non-Emacs empty hello still fails with 400 no-agents.
+	simW := httptest.NewRecorder()
+	handleTransportHello(simW, httptest.NewRequest(http.MethodPost, "/local/transport/hello",
+		bytes.NewReader([]byte(`{"transport":"sim","agents":[]}`))))
+	if simW.Code != http.StatusBadRequest || !strings.Contains(simW.Body.String(), `"no-agents"`) {
+		t.Fatalf("sim empty hello = %d %s", simW.Code, simW.Body.String())
+	}
+
+	// Emacs empty hello succeeds so Mobile Magnus stays online when 0 active agents are running.
+	hello1 := httptest.NewRecorder()
+	handleTransportHello(hello1, httptest.NewRequest(http.MethodPost, "/local/transport/hello",
+		bytes.NewReader([]byte(`{"transport":"emacs","agents":[]}`))))
+	if hello1.Code != http.StatusOK {
+		t.Fatalf("emacs empty hello = %d %s", hello1.Code, hello1.Body.String())
+	}
+	var resp1 struct {
+		Lease string `json:"lease"`
+	}
+	if err := json.Unmarshal(hello1.Body.Bytes(), &resp1); err != nil || resp1.Lease == "" {
+		t.Fatalf("unmarshal hello1 = %v %+v", err, resp1)
+	}
+	createdLeases = append(createdLeases, resp1.Lease)
+
+	now := "2026-12-13T00:15:00Z"
+	idleSnap := magnusSnapshotRequest{
+		Lease: resp1.Lease, SchemaVersion: magnusSchemaVersion, Seq: 1,
+		GeneratedAt: now, DND: false, AttentionCount: 0,
+		Projects: []magnusProject{{
+			ID: "project-1", Name: "workspace", Directory: "/workspace",
+			AgentCount: 1, ActiveCount: 0, AttentionCount: 0,
+		}},
+		Agents: []magnusAgent{{
+			ID: "agent-archived", BridgeContactID: nil, Name: "old-friend",
+			Directory: "/workspace", ProjectID: "project-1",
+			Provider: "claude", Kind: "interactive", Status: "purged",
+			Expertise: []string{}, CreatedAt: &now, PurgedAt: &now,
+		}},
+		Reviews:       []magnusReviewSummary{},
+		ReviewDetails: []magnusReviewDetail{},
+	}
+	snapW := postMagnusSnapshot(t, idleSnap)
+	if snapW.Code != http.StatusOK || !strings.Contains(snapW.Body.String(), `"applied":true`) {
+		t.Fatalf("idle snapshot = %d %s", snapW.Code, snapW.Body.String())
+	}
+	if view := magnusPublicView(); !view.Available || len(view.Agents) != 1 || len(view.Projects) != 1 {
+		t.Fatalf("idle public view = %+v", view)
+	}
+
+	// Empty attest refreshes the 0-agent lease cleanly.
+	attW := httptest.NewRecorder()
+	handleTransportAttest(attW, httptest.NewRequest(http.MethodPost, "/local/transport/attest",
+		bytes.NewReader([]byte(`{"lease":"`+resp1.Lease+`","states":[]}`))))
+	if attW.Code != http.StatusOK {
+		t.Fatalf("idle attest = %d %s", attW.Code, attW.Body.String())
+	}
+
+	// A newer Emacs hello immediately supersedes the old 0-agent lease.
+	hello2 := httptest.NewRecorder()
+	handleTransportHello(hello2, httptest.NewRequest(http.MethodPost, "/local/transport/hello",
+		bytes.NewReader([]byte(`{"transport":"emacs","agents":[]}`))))
+	var resp2 struct {
+		Lease string `json:"lease"`
+	}
+	_ = json.Unmarshal(hello2.Body.Bytes(), &resp2)
+	createdLeases = append(createdLeases, resp2.Lease)
+
+	idleSnap.Seq = 2
+	staleW := postMagnusSnapshot(t, idleSnap)
+	if staleW.Code != http.StatusGone {
+		t.Fatalf("superseded 0-agent lease snapshot = %d %s, want 410", staleW.Code, staleW.Body.String())
+	}
+}

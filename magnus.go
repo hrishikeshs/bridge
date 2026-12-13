@@ -173,13 +173,17 @@ func magnusEmpty(reason string) magnusPublicResponse {
 }
 
 // magnusLeaseCurrentLocked reports whether token names a fresh Emacs remote
-// lease that still owns at least one of its contact mappings. remoteMu is held.
-// The mapping check prevents a superseded-but-not-yet-reaped lease from
-// replacing a newer Magnus snapshot.
+// lease that still owns its projection lane: either at least one of its contact
+// mappings is still current, or (when 0 active contacts are hosted so Mobile
+// Magnus stays available across archive-all / idle transitions) token is the
+// newest Emacs lease. remoteMu is held.
 func magnusLeaseCurrentLocked(token string) (*remoteLease, bool) {
 	l := remoteLeases[token]
 	if l == nil || l.stale() || l.flavor != "emacs" {
 		return l, false
+	}
+	if len(l.agents) == 0 {
+		return l, remoteLatestEmacsLease == token
 	}
 	for id := range l.agents {
 		if remoteLeaseByContact[id] == token {

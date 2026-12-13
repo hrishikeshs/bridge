@@ -1056,6 +1056,14 @@ test('Pass 1: smart roster sorting, >3 archived collapse, interactive project fi
     assert.equal(h.qsa('#magnus-review-body .md-list li').length, 2, 'renders markdown list items');
     assert.ok(h.qs('#magnus-review-body .md-pre code'), 'renders fenced code block');
     assert.ok(h.qs('#magnus-review-body .md-quote'), 'renders markdown blockquote');
+    await h.click('magnus-review-close');
+
+    // Pass 2: unbridged active agent displays explicit "connecting…" reason (and "8-agent cap" when 8 are bridged)
+    const zetaCard = h.qs('.magnus-agent-card[data-agent-id="z-idle"]');
+    assert.match(zetaCard.textContent, /connecting…/);
+    await h.click(zetaCard.querySelector('.magnus-card-main'));
+    assert.match(h.$('magnus-agent-body').textContent, /waiting for Magnus to capture the provider session ID/);
+    await h.click('magnus-agent-close');
   } finally {
     h.teardown();
   }

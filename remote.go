@@ -84,9 +84,10 @@ type remoteLease struct {
 }
 
 var (
-	remoteMu             sync.Mutex
-	remoteLeases         = map[string]*remoteLease{}
-	remoteLeaseByContact = map[string]string{} // contact id -> current lease token (hello replaces)
+	remoteMu               sync.Mutex
+	remoteLeases           = map[string]*remoteLease{}
+	remoteLeaseByContact   = map[string]string{} // contact id -> current lease token (hello replaces)
+	remoteLatestEmacsLease string                // newest active flavor=="emacs" lease (tracks supersession even at 0 agents)
 )
 
 const (
@@ -174,6 +175,9 @@ func remoteReapLocked() {
 // Caller holds remoteMu.
 func remoteDeleteLeaseLocked(token string) {
 	delete(remoteLeases, token)
+	if remoteLatestEmacsLease == token {
+		remoteLatestEmacsLease = ""
+	}
 	magnusIntentDropLeaseLocked(token)
 	for cid, t := range remoteLeaseByContact {
 		if t == token {
@@ -424,7 +428,8 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad-request"})
 		return
 	}
-	if len(req.Agents) == 0 {
+	flavor := sanitizeFlavor(req.Transport)
+	if len(req.Agents) == 0 && flavor != "emacs" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no-agents"})
 		return
 	}
@@ -432,7 +437,6 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too-many-agents"})
 		return
 	}
-	flavor := sanitizeFlavor(req.Transport)
 	protocol := negotiatedTransportProtocol(r.URL.Path, req.Protocol)
 	provider := sanitizeFlavor(req.Provider)
 	if req.Provider == "" {
@@ -460,7 +464,11 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 		prependWakeDigest(c) // lead the backlog with a since-you-woke line if this was a real wake
 		flushMailbox(c)      // defers pre-attest (Ready false); the digest waits durably with the backlog
 	}
-	audit("remote-hello", flavor+" "+strings.Join(names, " "), "local")
+	helloDetail := flavor + " " + strings.Join(names, " ")
+	if len(names) == 0 {
+		helloDetail = flavor + " (idle)"
+	}
+	audit("remote-hello", helloDetail, "local")
 
 	token := randomHex(32)
 	remoteMu.Lock()
@@ -473,6 +481,9 @@ func handleTransportHello(w http.ResponseWriter, r *http.Request) {
 		lastSeen: time.Now(),
 		agents:   ids,
 		states:   map[string]remoteState{},
+	}
+	if flavor == "emacs" {
+		remoteLatestEmacsLease = token
 	}
 	for id := range ids {
 		remoteLeaseByContact[id] = token // hello replaces any prior mapping for these agents
