@@ -229,7 +229,6 @@ export const state = {
   wired: false,          // one-time listeners/intervals installed (init re-runs)
   hydrated: false,       // eventCache replayed into state once (init re-runs)
   routeReady: false,     // history baseline is established exactly once
-  openThreadRootId: null,// root event id of the open Slack-style reply thread sheet
   revokedRuleIds: new Set(), // rule ids revoked inline from feed chips this session
 };
 
@@ -932,7 +931,6 @@ function showMagnus() {
 function openThread(id) {
   const enteringThread = state.view !== 'thread' || state.selected !== id;
   exitSelectMode();          // #34: a selection never crosses threads
-  if (enteringThread) closeReplyThread();
   if (state.selected && state.selected !== id) clearAttachment();
   state.view = 'thread';
   state.selected = id;
@@ -1043,11 +1041,9 @@ function previewCachedRoute() {
 window.addEventListener('popstate', routeFromLocation);
 
 function closeTransientSurfaces() {
-  actionReturnThreadRootId = null;
   closeActionSheet();
   closeForwardSheet();
   closeTermSheet();
-  closeReplyThread();
   closeProjectChannelSheet();
   closeMagnusSheets();
   closeModal($('settings-sheet'));
@@ -1228,43 +1224,12 @@ function visiblePending() {
   return state.pending.filter((m) => eventTouchesTarget(m.agent, state.selected, members));
 }
 
-/** @param {BridgeEvent} e @returns {boolean} */
-function isThreadableEvent(e) {
-  return e.type === 'sent' || e.type === 'reply' || e.type === 'mention' || e.type === 'peer';
-}
-
 function renderFeed() {
   if (state.view !== 'thread' || !state.selected) return;   // feed is hidden
   const feed = $('feed');
   const stick = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
   feed.innerHTML = '';
   const all = visibleEvents();
-  const allPending = visiblePending();
-  /** @type {Map<number, BridgeEvent>} */
-  const byId = new Map();
-  for (const e of all) {
-    if (e.id != null) byId.set(e.id, e);
-  }
-  /** @type {Map<number, Array<BridgeEvent | PendingMsg>>} */
-  const repliesByRoot = new Map();
-  for (const e of all) {
-    if (e.thread_id && e.thread_id > 0 && byId.has(e.thread_id) && isThreadableEvent(e)) {
-      const list = repliesByRoot.get(e.thread_id) || [];
-      list.push(e);
-      repliesByRoot.set(e.thread_id, list);
-    }
-  }
-  for (const m of allPending) {
-    if (m.threadId && m.threadId > 0 && byId.has(m.threadId)) {
-      const list = repliesByRoot.get(m.threadId) || [];
-      list.push(m);
-      repliesByRoot.set(m.threadId, list);
-    }
-  }
-  const mainAll = all.filter((e) => !(e.thread_id && e.thread_id > 0 &&
-    !e.also_channel && byId.has(e.thread_id) && isThreadableEvent(e)));
-  const mainPending = allPending.filter((m) => !(m.threadId && m.threadId > 0 &&
-    !m.alsoChannel && byId.has(m.threadId)));
 
   // resolveAttentions walks the FULL thread: a prompt's resolver (approve /
   // clear / a superseding attention) can land many events after it, past the
@@ -1272,8 +1237,8 @@ function renderFeed() {
   const resolutions = resolveAttentions(all);   // attn event id -> resolution
   // The DOM, though, only carries the newest slice — a 400-message thread paints
   // its tail instantly. Older events wait behind a "show earlier" row at the top.
-  const events = mainAll.slice(-state.feedWindow);
-  if (events.length < mainAll.length) feed.appendChild(showEarlierButton(mainAll.length - events.length));
+  const events = all.slice(-state.feedWindow);
+  if (events.length < all.length) feed.appendChild(showEarlierButton(all.length - events.length));
   let lastDay = '';   // day separators compute over the rendered window only
   for (const event of events) {
     const day = (event.ts || '').slice(0, 10);   // group by calendar day
@@ -1295,25 +1260,9 @@ function renderFeed() {
       res = { kind: 'cleared', ts: null };
     }
     feed.appendChild(renderEvent(event, res));
-    if (event.thread_id && event.thread_id > 0 && event.also_channel && byId.has(event.thread_id)) {
-      feed.appendChild(renderAlsoChannelTag(event));
-    }
-    const threadReplies = event.id != null ? repliesByRoot.get(event.id) : null;
-    if (threadReplies && threadReplies.length) {
-      feed.appendChild(renderThreadSummaryPill(event, threadReplies));
-    }
   }
-  for (const msg of mainPending) {
+  for (const msg of visiblePending()) {
     feed.appendChild(renderPending(msg));
-    if (msg.threadId && msg.threadId > 0 && msg.alsoChannel && byId.has(msg.threadId)) {
-      const tag = document.createElement('button');
-      tag.type = 'button';
-      tag.className = 'also-channel-tag from-sent';
-      tag.textContent = '↪ replied in thread →';
-      const rootId = msg.threadId;
-      tag.onclick = () => openReplyThread(rootId);
-      feed.appendChild(tag);
-    }
   }
   const now = Date.now();
   const members = projectChannelMemberSet(state.selected);
@@ -1338,43 +1287,6 @@ function renderFeed() {
   // photo to #crew would stick queued. Disable the attach button in a room.
   /** @type {HTMLButtonElement} */ ($('attach-btn')).disabled = isRoomId(state.selected);
   updateChannelTargetBar();
-  if (state.openThreadRootId != null && !$('reply-thread-sheet')?.classList.contains('hidden')) {
-    renderReplyThread();
-  }
-}
-
-/** @param {BridgeEvent} event @returns {HTMLElement} */
-function renderAlsoChannelTag(event) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'also-channel-tag' + (event.type === 'sent' ? ' from-sent' : '');
-  btn.textContent = '↪ replied in thread →';
-  const rootId = event.thread_id || 0;
-  btn.onclick = () => openReplyThread(rootId);
-  return btn;
-}
-
-/** @param {BridgeEvent} rootEvent @param {Array<BridgeEvent | PendingMsg>} replies @returns {HTMLElement} */
-function renderThreadSummaryPill(rootEvent, replies) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'thread-summary-pill' + (rootEvent.type === 'sent' ? ' from-sent' : '');
-  const count = replies.length;
-  const last = replies[replies.length - 1];
-  const lastIsSent = /** @type {any} */ (last).type === 'sent' || /** @type {any} */ (last).mstate !== undefined;
-  const lastAuthor = lastIsSent ? 'you' : (last.name || 'agent');
-  const countEl = document.createElement('span');
-  countEl.textContent = '💬 ' + count + (count === 1 ? ' reply' : ' replies');
-  btn.appendChild(countEl);
-  const meta = document.createElement('span');
-  meta.className = 'thread-summary-meta';
-  const ts = localTime(last.ts);
-  meta.textContent = '· ' + lastAuthor + (ts ? ' · ' + ts : '') + ' →';
-  btn.appendChild(meta);
-  btn.onclick = () => {
-    if (rootEvent.id != null) openReplyThread(rootEvent.id);
-  };
-  return btn;
 }
 
 /* The "↑ show earlier" row at the top of a windowed feed. Widening the window
@@ -1457,7 +1369,6 @@ function renderEvent(event, resolution) {
         name: 'you',
         type: event.type,
         text: event.text || '',
-        threadId: event.thread_id || 0,
       });
       attachSelect(el, event.id);   // #34: your own messages export too
     }
@@ -1531,7 +1442,6 @@ function replyBubbles(event, cls, whoEl) {
     name: event.name || 'agent',
     type: event.type,
     text,
-    threadId: event.thread_id || 0,
   });
   if (parts.length <= 1) {
     const el = document.createElement('div');
@@ -3141,155 +3051,6 @@ $('channel-mention-btn')?.addEventListener('click', () => {
   updateMentionBarFor(input, $('mention-bar'));
 });
 
-/* ---------- Slack-style reply thread sheet ---------- */
-
-const threadInput = /** @type {HTMLTextAreaElement | null} */ ($('thread-reply-input'));
-
-function autogrowThreadInput() {
-  if (!threadInput) return;
-  threadInput.style.height = 'auto';
-  threadInput.style.height = Math.min(threadInput.scrollHeight, 120) + 'px';
-}
-
-/** @param {number} rootId */
-function openReplyThread(rootId) {
-  if (!rootId) return;
-  state.openThreadRootId = rootId;
-  const alsoChk = /** @type {HTMLInputElement | null} */ ($('thread-also-channel'));
-  if (alsoChk) alsoChk.checked = false;
-  hideMentionBar($('thread-mention-bar'));
-  renderReplyThread();
-  openModal($('reply-thread-sheet'), threadInput || $('reply-thread-close'));
-}
-
-function closeReplyThread() {
-  actionReturnThreadRootId = null;
-  state.openThreadRootId = null;
-  hideMentionBar($('thread-mention-bar'));
-  const sheet = $('reply-thread-sheet');
-  if (sheet && !sheet.classList.contains('hidden')) closeModal(sheet);
-}
-
-function renderReplyThread() {
-  const rootId = state.openThreadRootId;
-  const body = $('reply-thread-body');
-  if (!rootId || !body) return;
-  const all = visibleEvents();
-  const root = all.find((e) => e.id === rootId) || state.events.find((e) => e.id === rootId);
-  const replies = all.filter((e) => e.thread_id === rootId && isThreadableEvent(e));
-  const pendingReplies = visiblePending().filter((m) => m.threadId === rootId);
-  const totalCount = replies.length + pendingReplies.length;
-
-  const tName = threadName(state.selected) || 'conversation';
-  $('reply-thread-title').textContent = 'Thread in ' + tName;
-  $('reply-thread-subtitle').textContent = totalCount === 0
-    ? 'Start a focused sub-thread'
-    : totalCount + (totalCount === 1 ? ' reply' : ' replies');
-
-  const alsoRow = $('thread-also-channel-row');
-  const alsoLbl = $('thread-also-channel-label');
-  if (alsoRow && alsoLbl) {
-    const inRoom = isRoomId(state.selected);
-    alsoRow.classList.toggle('hidden', !inRoom);
-    if (inRoom) alsoLbl.textContent = 'Also send to ' + tName;
-  }
-
-  body.innerHTML = '';
-  if (root) {
-    body.appendChild(renderEvent(root));
-  }
-  const divider = document.createElement('div');
-  divider.className = 'reply-thread-divider';
-  divider.textContent = totalCount === 0
-    ? 'Replies stay tucked under this message'
-    : totalCount + (totalCount === 1 ? ' reply' : ' replies');
-  body.appendChild(divider);
-
-  for (const r of replies) {
-    body.appendChild(renderEvent(r));
-  }
-  for (const m of pendingReplies) {
-    body.appendChild(renderPending(m));
-  }
-  const now = Date.now();
-  const participantIds = new Set();
-  if (root && root.agent && !isRoomId(root.agent)) participantIds.add(root.agent);
-  for (const r of replies) {
-    if (r.agent && !isRoomId(r.agent)) participantIds.add(r.agent);
-  }
-  for (const [id, until] of state.typing) {
-    if (until < now) continue;
-    if (!participantIds.has(id) && state.selected !== id) continue;
-    const contact = state.contacts.find((c) => c.id === id);
-    if (contactNeedsAttention(contact)) continue;
-    body.appendChild(typingBubble(contactName(id) || 'contact'));
-  }
-  body.scrollTop = body.scrollHeight;
-}
-
-function sendThreadReply() {
-  if (!threadInput || !state.selected || !state.openThreadRootId) return;
-  const body = threadInput.value.trim();
-  if (!body) return;
-  if (outboundTooLong(body)) {
-    flashToast('Reply is over 4,000 bytes — shorten it before sending');
-    threadInput.focus();
-    return;
-  }
-  const alsoChk = /** @type {HTMLInputElement | null} */ ($('thread-also-channel'));
-  const alsoChannel = isRoomId(state.selected) && !!(alsoChk && alsoChk.checked);
-  /** @type {PendingMsg} */
-  const msg = {
-    clientId: crypto.randomUUID(),
-    agent: state.selected,
-    name: threadName(state.selected) || '?',
-    text: body,
-    image: null,
-    quote: null,
-    threadId: state.openThreadRootId,
-    alsoChannel,
-    ts: new Date().toISOString(),
-    mstate: 'sending',
-    inflight: false,
-  };
-  state.pending.push(msg);
-  if (!savePending()) {
-    state.pending.pop();
-    flashToast('Couldn’t save a retry copy — reply kept in composer');
-    threadInput.focus();
-    return;
-  }
-  threadInput.value = '';
-  autogrowThreadInput();
-  hideMentionBar($('thread-mention-bar'));
-  renderFeed();
-  if (!state.connected) {
-    msg.mstate = 'queued';
-    savePending();
-    renderFeed();
-    return;
-  }
-  deliver(msg);
-}
-
-if (threadInput) {
-  threadInput.addEventListener('input', () => {
-    autogrowThreadInput();
-    updateMentionBarFor(threadInput, $('thread-mention-bar'));
-  });
-  threadInput.addEventListener('click', () => updateMentionBarFor(threadInput, $('thread-mention-bar')));
-  threadInput.addEventListener('keyup', () => updateMentionBarFor(threadInput, $('thread-mention-bar')));
-  threadInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !coarsePointer) {
-      e.preventDefault();
-      sendThreadReply();
-    }
-  });
-}
-$('thread-reply-send')?.addEventListener('click', sendThreadReply);
-$('reply-thread-close')?.addEventListener('click', closeReplyThread);
-$('reply-thread-backdrop')?.addEventListener('click', closeReplyThread);
-
 /* ---------- quoting & reactions ----------
 
    Long-press (or right-click) a reply/peer/mention bubble to raise a small
@@ -3345,7 +3106,7 @@ let actionOpenedAt = 0;
 /** @type {{id:number, t:number, x:number, y:number} | null} */
 let lastTap = null;   // the previous clean tap — the double-tap detector's memory
 
-/** @typedef {{id:number, agentId?:string, name:string, type?:string, text:string, threadId?:number}} BubbleMeta */
+/** @typedef {{id:number, agentId?:string, name:string, type?:string, text:string}} BubbleMeta */
 /** @param {HTMLElement} el @param {BubbleMeta} meta */
 function attachBubbleActions(el, meta) {
   el.addEventListener('touchstart', (e) => {
@@ -3418,15 +3179,8 @@ function attachBubbleActions(el, meta) {
    double-tap would instantly fire whichever reaction it landed on. Desktop
    paths (contextmenu/dblclick) dispatch no trailing click and skip the guard,
    so a mouse user's immediate click still lands. */
-/** @type {number | null} */
-let actionReturnThreadRootId = null;
-
 /** @param {BubbleMeta} meta @param {{x:number, y:number}} at @param {'menu'|'react'} mode @param {boolean} [ghostGuard] */
 function openActionSheet(meta, at, mode, ghostGuard) {
-  const inThreadDrawer = state.openThreadRootId != null &&
-    !$('reply-thread-sheet')?.classList.contains('hidden');
-  actionReturnThreadRootId = inThreadDrawer ? state.openThreadRootId : null;
-
   /** @param {() => void} fn @returns {() => void} */
   const armed = (fn) => ghostGuard
     ? () => { if (Date.now() - actionOpenedAt < 350) return; fn(); }
@@ -3435,34 +3189,20 @@ function openActionSheet(meta, at, mode, ghostGuard) {
   reactions.innerHTML = '';
   const menuMode = mode === 'menu';
   $('action-quote').classList.toggle('hidden', !menuMode);
-  $('action-thread')?.classList.toggle('hidden', !menuMode || inThreadDrawer);
   $('action-copy').classList.toggle('hidden', !menuMode);
   $('action-forward').classList.toggle('hidden', !menuMode);
   $('action-select').classList.toggle('hidden', !menuMode);
   if (menuMode) {
     $('action-quote').onclick = armed(() => {
-      actionReturnThreadRootId = null;
-      state.openThreadRootId = null;
       setQuote(meta);
       closeActionSheet();
     });
-    if ($('action-thread')) {
-      $('action-thread').onclick = armed(() => {
-        actionReturnThreadRootId = null;
-        closeActionSheet();
-        openReplyThread(meta.threadId || meta.id);
-      });
-    }
     $('action-copy').onclick = armed(() => { copyBubbleText(meta.text); closeActionSheet(); });
     $('action-forward').onclick = armed(() => {
-      actionReturnThreadRootId = null;
-      state.openThreadRootId = null;
       closeActionSheet();
       openForwardSheet(meta);
     });
     $('action-select').onclick = armed(() => {
-      actionReturnThreadRootId = null;
-      state.openThreadRootId = null;
       closeActionSheet();
       enterSelectMode(meta.id);
     });
@@ -3861,12 +3601,7 @@ function firstEmoji(str) {
 }
 
 function closeActionSheet() {
-  const restoreRootId = actionReturnThreadRootId;
-  actionReturnThreadRootId = null;
   closeModal($('action-sheet'));
-  if (restoreRootId != null) {
-    openReplyThread(restoreRootId);
-  }
 }
 
 // Raise the menu AT the press point (touch or cursor), in viewport coordinates.
@@ -3916,7 +3651,6 @@ document.addEventListener('keydown', (e) => {
     }
     closeForwardSheet();
     closeTermSheet();
-    closeReplyThread();
     closeProjectChannelSheet();
   }
 });
@@ -4007,13 +3741,11 @@ async function deliver(msg) {
   msg.mstate = 'sending';
   savePending();
   renderFeed();
-  /** @type {{agent:string, text:string, client_id:string, image?:string, quote?:Quote, thread_id?:number, also_channel?:boolean}} */
+  /** @type {{agent:string, text:string, client_id:string, image?:string, quote?:Quote}} */
   const payload = { agent: msg.agent, text: msg.text, client_id: msg.clientId };
   if (msg.image) payload.image = msg.image;
-  // Quote & thread fields ride on /api/send only (the upload path ignores them).
+  // Quote fields ride on /api/send only (the upload path ignores them).
   if (msg.quote && !msg.image) payload.quote = msg.quote;
-  if (msg.threadId && !msg.image) payload.thread_id = msg.threadId;
-  if (msg.alsoChannel && !msg.image) payload.also_channel = true;
   const res = await api(msg.image ? '/api/upload' : '/api/send', payload);
   msg.inflight = false;
   if (res && res.ok) {
@@ -4068,7 +3800,6 @@ function savePending() {
       state.pending.filter((m) => m.mstate !== 'sent').map((m) => ({
         clientId: m.clientId, agent: m.agent, name: m.name, text: m.text,
         image: m.image || null, quote: m.quote || null,
-        threadId: m.threadId || 0, alsoChannel: !!m.alsoChannel,
         ts: m.ts, mstate: m.mstate,
       }))));
     return true;

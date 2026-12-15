@@ -199,7 +199,6 @@ func applySemanticEvent(c *Contact, ev SemanticEvent) bool {
 			_, fresh := emitEventOnce(Event{
 				Type: "reply", Agent: c.ID, Name: c.Name, Text: text,
 				SourceID: semanticEventSourceID(c.ID, ev.ID),
-				ThreadID: contactActiveThread(c.ID),
 			})
 			if fresh {
 				dispatchPluginEvent("reply.out", c, map[string]any{"text": text})

@@ -308,10 +308,7 @@ func handleLocalSend(w http.ResponseWriter, r *http.Request) {
 
 	if req.To == "" {
 		audit("agent-send", senderName+": "+req.Text, "local")
-		emitEvent(Event{
-			Type: "reply", Agent: senderID, Name: senderName, Text: req.Text,
-			ThreadID: contactActiveThread(senderID),
-		})
+		Emit("reply", senderID, senderName, req.Text)
 		notifyPush(senderName, req.Text, "msg-"+senderID, senderID)
 		dispatchPluginEvent("reply.out", registry.Resolve(senderID), map[string]any{"text": req.Text})
 		resp := map[string]any{"ok": true}
@@ -338,11 +335,11 @@ func handleLocalSend(w http.ResponseWriter, r *http.Request) {
 		if len(mentioned) > 0 && !mentionAll {
 			targets = mentioned
 		}
-		anyLive := fanoutContacts(targets, senderName, "bridge", room.Name, req.Text, senderID, contactActiveThread(senderID))
+		anyLive := fanoutContacts(targets, senderName, "bridge", room.Name, req.Text, senderID)
 		audit("switchboard-room", senderName+" in "+room.Name+": "+req.Text, "local")
 		emitEvent(Event{
 			Type: "peer", Agent: room.ID, Name: senderName, Text: req.Text,
-			ThreadID: contactActiveThread(senderID), Mentions: mentionNames,
+			Mentions: mentionNames,
 		})
 		notifyPush(senderName+" in "+room.Name, req.Text, "msg-"+room.ID, room.ID)
 		resp := map[string]any{"ok": true}

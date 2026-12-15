@@ -314,39 +314,10 @@
     <div id="action-sheet" class="hidden" role="dialog" aria-modal="true" aria-label="Message actions">
       <div id="action-menu">
         <button id="action-quote" class="action-item">↩ Quote</button>
-        <button id="action-thread" class="action-item">💬 Reply in thread</button>
         <button id="action-copy" class="action-item">⧉ Copy</button>
         <button id="action-forward" class="action-item">↪ Forward…</button>
         <button id="action-select" class="action-item">☑ Select…</button>
         <div id="action-reactions"></div>
-      </div>
-    </div>
-
-    <!-- SLACK-STYLE THREAD DRAWER — root message + threaded replies + scoped composer. -->
-    <div id="reply-thread-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="reply-thread-title">
-      <div class="sheet-backdrop" id="reply-thread-backdrop"></div>
-      <div class="sheet-panel reply-thread-panel">
-        <div class="sheet-grip"></div>
-        <div class="sheet-header">
-          <div class="reply-thread-heading">
-            <span class="sheet-title" id="reply-thread-title">Thread</span>
-            <span class="reply-thread-subtitle" id="reply-thread-subtitle"></span>
-          </div>
-          <button id="reply-thread-close" type="button">Done</button>
-        </div>
-        <div id="reply-thread-body" class="reply-thread-body"></div>
-        <div class="reply-thread-footer">
-          <div id="thread-mention-bar" class="mention-bar hidden" role="listbox" aria-label="Thread mention suggestions"></div>
-          <label id="thread-also-channel-row" class="thread-also-channel-row hidden">
-            <input id="thread-also-channel" type="checkbox">
-            <span id="thread-also-channel-label">Also send to channel</span>
-          </label>
-          <div class="thread-composer">
-            <textarea id="thread-reply-input" rows="1" placeholder="Reply in thread…"
-                      autocomplete="off" inputmode="text" aria-label="Reply in thread"></textarea>
-            <button id="thread-reply-send" type="button" aria-label="Send thread reply">↑</button>
-          </div>
-        </div>
       </div>
     </div>
 

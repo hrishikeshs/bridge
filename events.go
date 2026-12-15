@@ -48,12 +48,8 @@ type Event struct {
 	// still loads unchanged.
 	QuoteName    string `json:"quote_name,omitempty"`
 	QuoteExcerpt string `json:"quote_excerpt,omitempty"`
-	// ThreadID links a reply to its root Event.ID (0/omitted for top-level
-	// messages). AlsoChannel echoes a threaded send in the main channel stream.
 	// Mentions lists resolved @-mentioned agent names (or "all") on room sends.
-	ThreadID    int64    `json:"thread_id,omitempty"`
-	AlsoChannel bool     `json:"also_channel,omitempty"`
-	Mentions    []string `json:"mentions,omitempty"`
+	Mentions []string `json:"mentions,omitempty"`
 	// RuleID / RulePattern identify the learned project rule on "auto-approved"
 	// events so the phone can offer an inline 1-tap Revoke button.
 	RuleID      string `json:"rule_id,omitempty"`
@@ -68,76 +64,7 @@ var (
 	// historyWriteMu serializes history-file writes performed outside eventsMu,
 	// so a lock-free append can't interleave with a compaction rewrite (M9).
 	historyWriteMu sync.Mutex
-
-	activeThreadMu      sync.Mutex
-	activeThreadByAgent = map[string]int64{} // contact id -> root event id of most recent delivered thread turn
 )
-
-// setContactActiveThread binds (or clears, when threadID <= 0) the thread root
-// associated with a contact's current inbound turn so its terminal/JSONL
-// replies automatically land inside that thread.
-func setContactActiveThread(contactID string, threadID int64) {
-	if contactID == "" {
-		return
-	}
-	activeThreadMu.Lock()
-	if threadID <= 0 {
-		delete(activeThreadByAgent, contactID)
-	} else {
-		activeThreadByAgent[contactID] = threadID
-	}
-	activeThreadMu.Unlock()
-}
-
-func contactActiveThread(contactID string) int64 {
-	if contactID == "" {
-		return 0
-	}
-	activeThreadMu.Lock()
-	tid := activeThreadByAgent[contactID]
-	activeThreadMu.Unlock()
-	return tid
-}
-
-// threadParticipantIDs returns unique event.Agent values that authored the root
-// message or any reply in threadID.
-func threadParticipantIDs(threadID int64) []string {
-	if threadID <= 0 {
-		return nil
-	}
-	eventsMu.Lock()
-	defer eventsMu.Unlock()
-	seen := map[string]bool{}
-	var out []string
-	for _, ev := range events {
-		if (ev.ID == threadID || ev.ThreadID == threadID) && ev.Agent != "" && !isRoom(ev.Agent) && !seen[ev.Agent] {
-			seen[ev.Agent] = true
-			out = append(out, ev.Agent)
-		}
-	}
-	return out
-}
-
-// threadContextQuote returns a sanitized (name, excerpt) for the root message
-// of threadID so terminal agents woken by a threaded reply see what thread is
-// being continued even when no manual quote chip was armed.
-func threadContextQuote(threadID int64) (string, string) {
-	if threadID <= 0 {
-		return "", ""
-	}
-	ev, ok := eventByID(threadID)
-	if !ok {
-		return "", ""
-	}
-	author := ev.Name
-	if ev.Type == "sent" {
-		author = authConfig.UserMention
-		if author == "" {
-			author = "you"
-		}
-	}
-	return sanitizeExcerpt(author, quoteMaxNameRunes), sanitizeExcerpt(ev.Text, quoteMaxExcerptRunes)
-}
 
 // latestOpenAttentionSnapshot returns the full prompt snapshot from the most
 // recent unresolved "attention" event for agentID (or "" if none is open).

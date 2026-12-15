@@ -227,38 +227,11 @@ func extractRoomMentions(text string, members []*Contact) (targets []*Contact, m
 	return targets, mentionNames, false
 }
 
-// threadParticipantContacts returns the subset of members that authored or
-// replied in threadID. Falls back to all members when no member is on the
-// thread yet (e.g. a human-started root message).
-func threadParticipantContacts(threadID int64, members []*Contact) []*Contact {
-	if threadID <= 0 {
-		return members
-	}
-	ids := threadParticipantIDs(threadID)
-	if len(ids) == 0 {
-		return members
-	}
-	inThread := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		inThread[id] = true
-	}
-	var out []*Contact
-	for _, c := range members {
-		if inThread[c.ID] {
-			out = append(out, c)
-		}
-	}
-	if len(out) == 0 {
-		return members
-	}
-	return out
-}
-
 // fanoutContacts delivers one room message to the selected target contacts
 // (skipping skipID), using direct holdInbound when targeting a single live
 // agent and staggered holdInboundStaggered across multiple live recipients to
 // prevent API thundering herds.
-func fanoutContacts(targets []*Contact, from, via, roomName, text, skipID string, threadID int64) bool {
+func fanoutContacts(targets []*Contact, from, via, roomName, text, skipID string) bool {
 	var recipients []*Contact
 	for _, c := range targets {
 		if c.ID != skipID {
@@ -271,7 +244,7 @@ func fanoutContacts(targets []*Contact, from, via, roomName, text, skipID string
 	for _, c := range recipients {
 		m := MailMessage{
 			From: from, Via: via, Text: text, TS: nowUTC(),
-			Room: roomName, ThreadID: threadID, Emitted: true,
+			Room: roomName, Emitted: true,
 		}
 		if c.Status == "live" {
 			if singleTarget {
@@ -290,7 +263,7 @@ func fanoutContacts(targets []*Contact, from, via, roomName, text, skipID string
 
 // fanoutRoom preserves the original #crew broadcast helper on top of fanoutContacts.
 func fanoutRoom(from, via, text, skipID string) bool {
-	return fanoutContacts(registry.Roster(), from, via, roomCrewName, text, skipID, 0)
+	return fanoutContacts(registry.Roster(), from, via, roomCrewName, text, skipID)
 }
 
 // ---------------------------------------------------------------------------
