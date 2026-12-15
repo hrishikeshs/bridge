@@ -653,7 +653,7 @@ function connectEvents() {
     state.lastContact = Date.now();
     setConnected(true);
     refreshStatus();         // roster may have changed while we were away
-    if (state.view === 'magnus') void refreshMagnus();
+    if (state.view === 'magnus' || isRoomId(state.selected)) void refreshMagnus();
     void rehydratePendingIntents();
     maybeHydrateAutoApproveRevokedState();
     flushOutbox();           // drain anything queued during the outage

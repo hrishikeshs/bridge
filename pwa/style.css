@@ -3075,23 +3075,20 @@ footer {
   background: var(--surface);
 }
 
-.project-channel-panel {
-  max-height: 88dvh;
+.project-channel-name-wrap {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 6px;
 }
-.project-channel-panel .magnus-create-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 0;
-  overflow-y: auto;
+.project-channel-hash {
+  flex: none;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--accent);
 }
-.project-channel-hint {
-  margin: -4px 0 2px;
-  font-size: 12px;
-  color: var(--dim);
-  line-height: 1.35;
+.project-channel-name-wrap .magnus-input {
+  flex: 1;
+  min-width: 0;
 }
 .project-folder-head {
   display: flex;
@@ -3127,6 +3124,7 @@ footer {
   border-color: var(--accent);
   background: var(--surface);
 }
+.project-folder-row.assigned,
 .project-folder-row.disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -3137,12 +3135,19 @@ footer {
   height: 20px;
   accent-color: var(--accent);
 }
-.project-folder-main {
+.project-folder-body {
   min-width: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+}
+.project-folder-top {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 .project-folder-name {
   font-size: 14px;
@@ -3152,7 +3157,7 @@ footer {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-folder-meta {
+.project-folder-path {
   font-size: 11.5px;
   color: var(--dim);
   overflow: hidden;
@@ -3169,18 +3174,8 @@ footer {
   font-size: 11px;
   font-weight: 600;
 }
-.project-channel-delete-btn {
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--hairline);
-  background: var(--pill-bg);
-  color: var(--danger, #c0392b);
-  font-size: 13.5px;
-  font-weight: 600;
-}
-.project-channel-delete-btn.confirm {
+#project-channel-delete.solid,
+#project-channel-delete.confirm {
   border-color: var(--danger, #c0392b);
   background: var(--danger, #c0392b);
   color: #fff;
