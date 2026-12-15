@@ -62,6 +62,7 @@
         <button id="menu-btn" class="menu-btn" title="Menu" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer">☰<span id="menu-attn-dot" class="menu-attn-dot hidden" aria-hidden="true"></span></button>
         <img class="brand-logo" src="/icons/icon-192.png" alt="" width="30" height="30">
         <span id="list-heading" class="brand-name" role="heading" aria-level="1" tabindex="-1">bridge</span>
+        <button id="new-channel-btn" type="button" class="list-new-channel-btn" title="New project channel" aria-label="New project channel">+ #</button>
         <button id="focus-btn" title="Focus — only your recent chats" aria-pressed="false">Focus</button>
         <span id="conn-dot" class="dot" role="img" aria-label="Disconnected"></span>
         <button id="settings-btn" title="settings" aria-label="Settings">⚙</button>
@@ -84,6 +85,10 @@
           <span id="thread-name" role="heading" aria-level="1" tabindex="-1"></span>
           <span id="thread-status" class="thread-status" role="status" aria-live="polite"></span>
         </div>
+        <!-- Project Channel Controls: spawn agent directly into this channel's
+             folder(s), or edit/delete the channel's folder list. -->
+        <button id="channel-new-btn" type="button" class="hidden" title="Spawn agent in channel" aria-label="Spawn agent in channel">+</button>
+        <button id="channel-edit-btn" type="button" class="hidden" title="Edit channel folders" aria-label="Edit channel folders">✎</button>
         <!-- Magnus Agent Inspector: one-tap jump to lifecycle/metadata sheet for Magnus-hosted contacts. -->
         <button id="thread-magnus-btn" class="hidden" title="Magnus agent details" aria-label="Magnus agent details">🧭</button>
         <!-- Live Terminal Peek: read-only tail of the agent's terminal. -->
@@ -208,6 +213,37 @@
         </div>
         <div id="nav-magnus-meta" class="drawer-footer"></div>
       </nav>
+    </div>
+
+    <!-- EXPLICIT PROJECT CHANNEL BUILDER — create/edit a named #channel bound
+         to an explicit 1:1 subset of server-discovered allowlisted folders. -->
+    <div id="project-channel-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="project-channel-title">
+      <div class="sheet-backdrop" id="project-channel-backdrop"></div>
+      <div class="sheet-panel magnus-detail-panel">
+        <div class="sheet-grip"></div>
+        <div class="sheet-header">
+          <span class="sheet-title" id="project-channel-title">New project channel</span>
+          <button id="project-channel-close" class="magnus-sheet-close" type="button">Cancel</button>
+        </div>
+        <form id="project-channel-form" class="magnus-create-form">
+          <label class="sheet-label" for="project-channel-name">Channel name</label>
+          <div class="project-channel-name-wrap">
+            <span class="project-channel-hash" aria-hidden="true">#</span>
+            <input id="project-channel-name" class="magnus-input" type="text" maxlength="40"
+                   placeholder="options-whisper" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <div class="project-folder-head">
+            <label class="sheet-label" for="project-folder-search">Folders (required, 1:1 per channel)</label>
+            <span id="project-folder-count" class="project-folder-count" role="status" aria-live="polite"></span>
+          </div>
+          <input id="project-folder-search" class="magnus-input" type="search"
+                 placeholder="Filter folders…" autocomplete="off" aria-label="Filter folders">
+          <div id="project-folder-list" class="project-folder-list" role="group" aria-label="Allowlisted folders"></div>
+          <p id="project-channel-error" class="magnus-form-error hidden" role="alert"></p>
+          <button id="project-channel-submit" type="submit" class="magnus-primary-btn" disabled>Create channel</button>
+          <button id="project-channel-delete" type="button" class="magnus-danger-btn hidden">Delete channel</button>
+        </form>
+      </div>
     </div>
 
     <!-- MAGNUS CREATE AGENT — start a new agent with a selected provider in

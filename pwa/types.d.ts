@@ -52,7 +52,29 @@ interface Room {
   name: string;
   kind?: 'crew' | 'project' | string;
   directory?: string;
+  folders?: string[];
   members?: string[];
+}
+
+interface ProjectChannel {
+  id: string;
+  name: string;
+  slug: string;
+  folders: string[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface ProjectFolderCandidate {
+  directory: string;
+  name: string;
+  display: string;
+  is_git_repo: boolean;
+  is_container: boolean;
+  magnus_project_id: string | null;
+  active_agents: number;
+  assigned_channel_id: string | null;
+  assigned_channel_name: string | null;
 }
 
 /** A stored/streamed event (SSE /api/events + /api/history). Mirrors the Go

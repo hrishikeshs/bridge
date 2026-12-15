@@ -442,3 +442,399 @@ test('tapping No on an approval card inside #project pre-seeds @agent and preser
   await h.sse({ id: 401, type: 'attention-clear', agent: 'wise-deer', name: 'wise-deer', text: '', ts: '2026-07-10T18:25:02Z' });
   assert.match(h.$('msg-input').placeholder, /Tell wise-deer what to do differently/);
 });
+
+test('explicit project channel builder enforces allowlisted folders, 1:1 assignment, slug validation, and 409 handling', async (t) => {
+  let conflictOnce = true;
+  const createdChannel = {
+    id: 'room:project:aabbcc112233',
+    name: '#my-platform',
+    slug: 'my-platform',
+    folders: ['/Users/hrishikeshs/workspace/options-whisper', '/Users/hrishikeshs/workspace/bridge'],
+  };
+  const statusState = projectStatus();
+  const h = await loadApp({
+    status: statusState,
+    handlers: {
+      '/api/projects': (call) => {
+        if (call.method === 'GET') {
+          return {
+            status: 200,
+            body: {
+              channels: [
+                {
+                  id: 'room:project:existing9999',
+                  name: '#magnus-core',
+                  slug: 'magnus-core',
+                  folders: ['/Users/hrishikeshs/workspace/magnus'],
+                },
+              ],
+              candidates: [
+                {
+                  directory: '/Users/hrishikeshs/workspace/options-whisper',
+                  name: 'options-whisper',
+                  display: '~/workspace/options-whisper',
+                  is_git_repo: true,
+                  is_container: false,
+                  magnus_project_id: 'proj-ow',
+                  active_agents: 2,
+                  assigned_channel_id: null,
+                  assigned_channel_name: null,
+                },
+                {
+                  directory: '/Users/hrishikeshs/workspace/bridge',
+                  name: 'bridge',
+                  display: '~/workspace/bridge',
+                  is_git_repo: true,
+                  is_container: false,
+                  magnus_project_id: 'proj-bridge',
+                  active_agents: 1,
+                  assigned_channel_id: null,
+                  assigned_channel_name: null,
+                },
+                {
+                  directory: '/Users/hrishikeshs/workspace/magnus',
+                  name: 'magnus',
+                  display: '~/workspace/magnus',
+                  is_git_repo: true,
+                  is_container: false,
+                  magnus_project_id: 'proj-mag',
+                  active_agents: 0,
+                  assigned_channel_id: 'room:project:existing9999',
+                  assigned_channel_name: '#magnus-core',
+                },
+              ],
+            },
+          };
+        }
+        if (conflictOnce) {
+          conflictOnce = false;
+          return {
+            status: 409,
+            body: { error: 'folder-already-assigned', conflict_channel: '#other-team' },
+          };
+        }
+        const nextRooms = statusState.rooms.concat([{
+          id: createdChannel.id,
+          name: createdChannel.name,
+          kind: 'project',
+          directory: createdChannel.folders[0],
+          folders: createdChannel.folders,
+          members: ['calm-wolf', 'vint', 'wise-deer'],
+        }]);
+        return {
+          status: 200,
+          body: { ok: true, channel: createdChannel, channels: [createdChannel], candidates: [], rooms: nextRooms },
+        };
+      },
+    },
+  });
+  t.after(() => h.teardown());
+
+  // Tap "+ #" button in list header to open explicit project channel builder.
+  await h.click('new-channel-btn');
+  await h.flush();
+  assert.equal(h.$('project-channel-sheet').classList.contains('hidden'), false);
+  assert.equal(h.$('project-channel-delete').classList.contains('hidden'), true);
+  assert.equal(h.$('project-channel-submit').disabled, true, 'submit disabled until valid name + >=1 folder');
+
+  // Already-assigned folder is strictly disabled (1:1 mapping) with an explicit badge.
+  const rows = h.qsa('#project-folder-list .project-folder-row');
+  assert.equal(rows.length, 3);
+  const magRow = rows.find((r) => r.textContent.includes('magnus'));
+  assert.equal(magRow.querySelector('input[type="checkbox"]').disabled, true);
+  assert.match(magRow.querySelector('.project-folder-assigned-tag').textContent, /in #magnus-core/);
+
+  // Reserved slug "crew" keeps submit disabled.
+  const nameIn = h.$('project-channel-name');
+  nameIn.value = 'crew';
+  h.dispatch('input', nameIn);
+  const owBox = rows.find((r) => r.textContent.includes('options-whisper')).querySelector('input[type="checkbox"]');
+  owBox.checked = true;
+  h.dispatch('change', owBox);
+  assert.equal(h.$('project-channel-submit').disabled, true, 'reserved name #crew cannot be created');
+
+  // Valid slug + 2 allowlisted folders enables submit.
+  nameIn.value = '#my-platform';
+  h.dispatch('input', nameIn);
+  const bridgeBox = rows.find((r) => r.textContent.includes('bridge')).querySelector('input[type="checkbox"]');
+  bridgeBox.checked = true;
+  h.dispatch('change', bridgeBox);
+  assert.equal(h.$('project-folder-count').textContent, '2 selected');
+  assert.equal(h.$('project-channel-submit').disabled, false);
+
+  // First submit hits 409 folder-already-assigned -> honest error shown, sheet stays open.
+  h.$('project-channel-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+  await h.flush();
+  assert.equal(h.$('project-channel-sheet').classList.contains('hidden'), false);
+  assert.match(h.$('project-channel-error').textContent, /already belongs to another channel \(#other-team\)/);
+
+  // Second submit succeeds -> sends exact action + allowlisted folders, closes sheet, opens new channel.
+  h.$('project-channel-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+  await h.flush();
+  const post = h.lastCallTo('/api/projects');
+  assert.equal(post.method, 'POST');
+  assert.equal(post.body.action, 'create');
+  assert.equal(post.body.name, 'my-platform');
+  assert.deepEqual(post.body.folders, [
+    '/Users/hrishikeshs/workspace/options-whisper',
+    '/Users/hrishikeshs/workspace/bridge',
+  ]);
+  assert.equal(h.$('project-channel-sheet').classList.contains('hidden'), true);
+  assert.equal(h.$('thread-view').classList.contains('hidden'), false);
+  assert.equal(h.$('thread-name').textContent, '#my-platform');
+});
+
+test('editing and 2-tap deleting an explicit channel updates rooms and exits deleted thread cleanly', async (t) => {
+  const st = projectStatus();
+  st.rooms[1].folders = ['/Users/hrishikeshs/workspace/options-whisper'];
+  const h = await loadApp({
+    status: st,
+    handlers: {
+      '/api/projects': (call) => {
+        if (call.method === 'GET') {
+          return {
+            status: 200,
+            body: {
+              channels: [{
+                id: 'room:project:optwhisper12',
+                name: '#options-whisper',
+                slug: 'options-whisper',
+                folders: ['/Users/hrishikeshs/workspace/options-whisper'],
+              }],
+              candidates: [{
+                directory: '/Users/hrishikeshs/workspace/options-whisper',
+                name: 'options-whisper',
+                display: '~/workspace/options-whisper',
+                is_git_repo: true,
+                is_container: false,
+                magnus_project_id: 'proj-ow',
+                active_agents: 2,
+                assigned_channel_id: 'room:project:optwhisper12',
+                assigned_channel_name: '#options-whisper',
+              }],
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: { ok: true, channels: [], candidates: [], rooms: [{ id: 'room:crew', name: '#crew' }] },
+        };
+      },
+    },
+  });
+  t.after(() => h.teardown());
+
+  // #crew and 1:1 DMs never expose #channel-edit-btn.
+  await h.openContact('#crew');
+  assert.equal(h.$('channel-edit-btn').classList.contains('hidden'), true);
+  await h.click('back-btn');
+  await h.openContact('vint');
+  assert.equal(h.$('channel-edit-btn').classList.contains('hidden'), true);
+  await h.click('back-btn');
+
+  // Inside explicit #options-whisper, edit button opens sheet with channel's own folder checked & editable.
+  await h.openContact('#options-whisper');
+  assert.equal(h.$('channel-edit-btn').classList.contains('hidden'), false);
+  await h.click('channel-edit-btn');
+  await h.flush();
+  assert.equal(h.$('project-channel-title').textContent, 'Edit #options-whisper');
+  assert.equal(h.$('project-channel-delete').classList.contains('hidden'), false);
+  const ownBox = h.qs('#project-folder-list input[type="checkbox"]');
+  assert.equal(ownBox.checked, true);
+  assert.equal(ownBox.disabled, false, 'folders owned by the channel being edited remain toggleable');
+
+  // 2-tap delete: first tap arms confirmation without POSTing; second tap POSTs delete and returns to list.
+  const postsBefore = h.callsTo('/api/projects').filter((c) => c.method === 'POST').length;
+  await h.click('project-channel-delete');
+  assert.equal(h.callsTo('/api/projects').filter((c) => c.method === 'POST').length, postsBefore);
+  assert.match(h.$('project-channel-delete').textContent, /Tap again to delete/);
+
+  await h.click('project-channel-delete');
+  await h.flush();
+  const delCall = h.lastCallTo('/api/projects');
+  assert.equal(delCall.method, 'POST');
+  assert.deepEqual(delCall.body, { action: 'delete', id: 'room:project:optwhisper12' });
+  assert.equal(h.$('project-channel-sheet').classList.contains('hidden'), true);
+  assert.equal(h.$('list-view').classList.contains('hidden'), false, 'deleting active channel returns to Chats list');
+  assert.equal(h.qs('#contact-list .row[data-contact-id="room:project:optwhisper12"]'), null);
+});
+
+test('0-agent explicit project channel stays visible even with empty contacts and refreshes on SSE projects event', async (t) => {
+  let statusCalls = 0;
+  const h = await loadApp({
+    status: {
+      contacts: [],
+      rooms: [
+        { id: 'room:crew', name: '#crew' },
+        {
+          id: 'room:project:empty0000001',
+          name: '#options-whisper',
+          kind: 'project',
+          directory: '/Users/hrishikeshs/workspace/options-whisper',
+          folders: ['/Users/hrishikeshs/workspace/options-whisper'],
+          members: [],
+        },
+      ],
+      my_status: '',
+      version: 'test',
+      started: 1700000000,
+      now: 1700000100,
+    },
+    handlers: {
+      '/api/status': () => {
+        statusCalls++;
+        return {
+          status: 200,
+          body: {
+            contacts: [],
+            rooms: [
+              { id: 'room:crew', name: '#crew' },
+              {
+                id: 'room:project:empty0000001',
+                name: '#options-whisper',
+                kind: 'project',
+                directory: '/Users/hrishikeshs/workspace/options-whisper',
+                folders: ['/Users/hrishikeshs/workspace/options-whisper'],
+                members: [],
+              },
+            ],
+            my_status: '',
+            version: 'test',
+            started: 1700000000,
+            now: 1700000100,
+          },
+        };
+      },
+    },
+  });
+  t.after(() => h.teardown());
+
+  const row = h.qs('#contact-list .row[data-contact-id="room:project:empty0000001"]');
+  assert.ok(row, '0-agent explicit project channel renders even when contacts is empty');
+  assert.match(row.querySelector('.row-status').textContent, /tap \+ inside to spawn/i);
+
+  await h.openContact('#options-whisper');
+  assert.match(h.$('thread-status').textContent, /tap \+ to spawn/i);
+  assert.match(h.$('channel-target-label').textContent, /No agents in #options-whisper yet — tap \+ to spawn one/);
+
+  const before = statusCalls;
+  await h.sseNamed('projects', { op: 'refresh' });
+  assert.ok(statusCalls > before, 'named SSE projects event refreshes /api/status');
+});
+
+test('in-channel + button spawns an agent strictly scoped to channel folders and respects Phase 2 inflight lock', async (t) => {
+  const st = projectStatus();
+  st.rooms = [
+    { id: 'room:crew', name: '#crew' },
+    {
+      id: 'room:project:singlefolder',
+      name: '#options-whisper',
+      kind: 'project',
+      directory: '/Users/hrishikeshs/workspace/options-whisper',
+      folders: ['/Users/hrishikeshs/workspace/options-whisper'],
+      members: ['calm-wolf', 'wise-deer'],
+    },
+    {
+      id: 'room:project:multifolder1',
+      name: '#platform',
+      kind: 'project',
+      directory: '/Users/hrishikeshs/workspace/options-whisper',
+      folders: ['/Users/hrishikeshs/workspace/options-whisper', '/Users/hrishikeshs/workspace/bridge'],
+      members: ['calm-wolf', 'vint', 'wise-deer'],
+    },
+  ];
+  let failOnce = false;
+  const h = await loadApp({
+    status: st,
+    handlers: {
+      '/api/magnus': () => ({
+        status: 200,
+        body: {
+          schema_version: 1,
+          available: true,
+          reason: null,
+          source_epoch: 'epoch-spawn',
+          seq: 1,
+          generated_at: '2026-07-10T18:00:00Z',
+          lease_age_s: 1,
+          dnd: false,
+          attention_count: 0,
+          agents: [],
+          reviews: [],
+          projects: [
+            { id: 'proj-ow', name: 'options-whisper', directory: '/Users/hrishikeshs/workspace/options-whisper', agent_count: 2, active_count: 2, attention_count: 0 },
+            { id: 'proj-br', name: 'bridge', directory: '/Users/hrishikeshs/workspace/bridge', agent_count: 1, active_count: 1, attention_count: 0 },
+            { id: 'proj-un', name: 'unrelated', directory: '/Users/hrishikeshs/workspace/unrelated', agent_count: 0, active_count: 0, attention_count: 0 },
+          ],
+        },
+      }),
+      '/api/magnus/intents': (call) => {
+        if (failOnce) throw new Error('network dropped');
+        return {
+          status: 200,
+          body: {
+            intent_id: 'int-chan-spawn-1',
+            client_id: call.body.client_id,
+            action: 'create_agent',
+            status: 'dispatched',
+          },
+        };
+      },
+    },
+  });
+  t.after(() => h.teardown());
+  await h.flush();
+
+  // Hidden in #crew and 1:1 DMs.
+  await h.openContact('#crew');
+  assert.equal(h.$('channel-new-btn').classList.contains('hidden'), true);
+  await h.click('back-btn');
+  await h.openContact('vint');
+  assert.equal(h.$('channel-new-btn').classList.contains('hidden'), true);
+  await h.click('back-btn');
+
+  // Single-folder channel: + is visible, locks project selector strictly to proj-ow.
+  await h.openContact('#options-whisper');
+  assert.equal(h.$('channel-new-btn').classList.contains('hidden'), false);
+  await h.click('channel-new-btn');
+  assert.equal(h.$('magnus-create-sheet').classList.contains('hidden'), false);
+  assert.equal(h.$('magnus-create-title').textContent, 'New agent in #options-whisper');
+  const singleOpts = Array.from(h.$('magnus-create-project').options).map((o) => o.value);
+  assert.deepEqual(singleOpts, ['proj-ow']);
+  assert.equal(h.$('magnus-create-project').disabled, true, 'single-folder channel locks project dropdown');
+
+  // Submit spawns agent via durable Phase 2 intent, closes sheet, toasts in thread.
+  await h.click(h.qs('#magnus-create-providers [data-provider="codex"]'));
+  h.$('magnus-create-name').value = 'ow-worker';
+  h.$('magnus-create-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+  await h.flush();
+  const call = h.lastCallTo('/api/magnus/intents');
+  assert.equal(call.body.action, 'create_agent');
+  assert.deepEqual(call.body.args, { project_id: 'proj-ow', provider: 'codex', name: 'ow-worker' });
+  assert.equal(h.$('magnus-create-sheet').classList.contains('hidden'), true);
+  assert.match(h.$('app-toast').textContent, /Starting codex agent/);
+
+  // Settled SSE magnus_intent receipt while still in thread view shows completion toast.
+  await h.sseNamed('magnus_intent', {
+    intent_id: 'int-chan-spawn-1',
+    client_id: call.body.client_id,
+    action: 'create_agent',
+    status: 'applied',
+    agent_id: 'mag-ow-1',
+  });
+  assert.match(h.$('app-toast').textContent, /Agent created — connecting to channel/);
+
+  // Multi-folder channel: selector offers ONLY the channel's 2 folders (never 'unrelated') and is enabled.
+  await h.click('back-btn');
+  await h.openContact('#platform');
+  await h.click('channel-new-btn');
+  const multiOpts = Array.from(h.$('magnus-create-project').options).map((o) => o.value).sort();
+  assert.deepEqual(multiOpts, ['proj-br', 'proj-ow']);
+  assert.equal(h.$('magnus-create-project').disabled, false);
+
+  // Ambiguous transport drop locks #channel-new-btn (Phase 2 B3 guarantee).
+  failOnce = true;
+  h.$('magnus-create-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+  await h.flush();
+  assert.equal(h.$('channel-new-btn').disabled, true, 'in-channel + button disabled while inflight intent awaits recovery');
+});

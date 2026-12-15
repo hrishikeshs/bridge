@@ -1068,3 +1068,61 @@ test('Pass 1: smart roster sorting, >3 archived collapse, interactive project fi
     h.teardown();
   }
 });
+
+test('Explicit channels: Magnus tab splits active Projects from collapsible Available repos and matches multi-folder channel jumps', async () => {
+  const snap = sampleSnapshot({
+    projects: [
+      { id: 'proj-ow', name: 'options-whisper', directory: '/Users/hrishikeshs/workspace/options-whisper', agent_count: 2, active_count: 2, attention_count: 0, coord: { available: false, updated_at: null, active_work_count: 0, decision_count: 0, discovery_count: 0 } },
+      { id: 'proj-zero-1', name: 'bridge', directory: '/Users/hrishikeshs/workspace/bridge', agent_count: 0, active_count: 0, attention_count: 0, coord: { available: false, updated_at: null, active_work_count: 0, decision_count: 0, discovery_count: 0 } },
+      { id: 'proj-zero-2', name: 'magnus', directory: '/Users/hrishikeshs/workspace/magnus', agent_count: 0, active_count: 0, attention_count: 0, coord: { available: false, updated_at: null, active_work_count: 0, decision_count: 0, discovery_count: 0 } },
+    ],
+  });
+  const h = await loadApp({
+    url: 'http://localhost/#/magnus',
+    status: {
+      contacts: [],
+      rooms: [
+        { id: 'room:crew', name: '#crew' },
+        {
+          id: 'room:project:multi1234567',
+          name: '#infra',
+          kind: 'project',
+          directory: '/Users/hrishikeshs/workspace/options-whisper',
+          folders: ['/Users/hrishikeshs/workspace/options-whisper', '/Users/hrishikeshs/workspace/bridge'],
+          members: [],
+        },
+      ],
+      my_status: '',
+      version: 'test',
+      started: 1700000000,
+      now: 1700000100,
+    },
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: snap }),
+    },
+  });
+  try {
+    await h.flush();
+    // Active projects render in "Projects (1)" section; 0-agent repos tuck into collapsed "Available repos (2)".
+    const titles = h.qsa('#magnus-content .magnus-section-title').map((el) => el.textContent);
+    assert.ok(titles.includes('Projects (1)'), 'active project renders in Projects section');
+
+    const reposDetails = h.qs('#magnus-content .magnus-repos-details');
+    assert.ok(reposDetails, '0-agent repos render in collapsible Available repos section');
+    assert.equal(reposDetails.hasAttribute('open'), false, 'Available repos collapsed by default when active projects exist');
+    assert.match(reposDetails.querySelector('summary').textContent, /Available repos \(2\)/);
+
+    // Multi-folder channel jump button matches the second folder (bridge) inside Available repos too!
+    const bridgeCard = reposDetails.querySelector('.magnus-project-card[data-project-id="proj-zero-1"]');
+    const jumpBtn = bridgeCard.querySelector('[data-action="open_project_channel"]');
+    assert.ok(jumpBtn, 'second folder in multi-folder channel links to #infra');
+    assert.equal(jumpBtn.textContent, '#infra');
+
+    // Unassigned repo (magnus) has no channel jump button, only + New.
+    const magCard = reposDetails.querySelector('.magnus-project-card[data-project-id="proj-zero-2"]');
+    assert.equal(magCard.querySelector('[data-action="open_project_channel"]'), null);
+    assert.ok(magCard.querySelector('[data-action="new_in_project"]'));
+  } finally {
+    h.teardown();
+  }
+});

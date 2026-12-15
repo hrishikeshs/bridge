@@ -60,6 +60,7 @@ import { renderList, updateUnreadTotals } from './list.js';
 import {
   refreshMagnus, handleMagnusSSE, handleMagnusIntentSSE, rehydratePendingIntents,
   closeMagnusSheets, updateNavActive, renderMagnus, magnusAgentForContact,
+  canSpawnInRoom, hasInflightMagnusIntent, openCreateSheetForRoom,
 } from './magnus.js';
 // settings.js imports renderList from this core (its toggleFocus re-renders the
 // list); re-export the binding so that import resolves here — keeping renderList
@@ -643,6 +644,10 @@ function connectEvents() {
     state.lastContact = Date.now();
     handleMagnusIntentSSE(/** @type {MessageEvent} */ (ev).data);
   });
+  source.addEventListener('projects', () => {
+    state.lastContact = Date.now();
+    void refreshStatus();
+  });
   source.onopen = () => {
     reconnectDelay = 1000;   // healthy link — reset the backoff
     state.lastContact = Date.now();
@@ -1043,6 +1048,7 @@ function closeTransientSurfaces() {
   closeForwardSheet();
   closeTermSheet();
   closeReplyThread();
+  closeProjectChannelSheet();
   closeMagnusSheets();
   closeModal($('settings-sheet'));
   closeCompactConfirm();
@@ -1124,18 +1130,33 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   // A room has no single pane: "#crew · everyone" or "#project · N live · names".
   if (isRoomId(state.selected)) {
     const r = roomById(state.selected);
+    const isProject = !!(r && r.kind === 'project');
     $('thread-name').textContent = (r && r.name) || '#crew';
     let status = 'everyone';
-    if (r && r.kind === 'project') {
+    if (isProject && r) {
       const members = roomMemberContacts(r.id);
       const liveCount = members.filter((c) => c.status !== 'offline').length;
       const names = members.map((c) => c.name).join(', ');
-      status = members.length ? `${liveCount} live · ${names}` : 'project channel';
+      const folderNames = (Array.isArray(r.folders) && r.folders.length
+        ? r.folders
+        : (r.directory ? [r.directory] : []))
+        .map((f) => String(f).replace(/\/+$/, '').split('/').pop() || f)
+        .join(', ');
+      status = members.length
+        ? `${liveCount} live · ${names}`
+        : (folderNames ? `${folderNames} · tap + to spawn` : 'project channel');
     }
     if ($('thread-status').textContent !== status) $('thread-status').textContent = status;
     $('stop-btn').classList.add('hidden');
     $('term-btn').classList.add('hidden');
     $('thread-magnus-btn')?.classList.add('hidden');
+    const spawnBtn = /** @type {HTMLButtonElement | null} */ ($('channel-new-btn'));
+    if (spawnBtn) {
+      const canSpawn = isProject && canSpawnInRoom(r);
+      spawnBtn.classList.toggle('hidden', !canSpawn);
+      spawnBtn.disabled = !canSpawn || hasInflightMagnusIntent();
+    }
+    $('channel-edit-btn')?.classList.toggle('hidden', !isProject);
     renderContextGauge(null);   // ── context gauge ── rooms have no bar
     updateChannelTargetBar();
     return;
@@ -1148,6 +1169,8 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   const offline = !c || c.status === 'offline';
   $('stop-btn').classList.toggle('hidden', offline);
   $('term-btn').classList.toggle('hidden', offline);
+  $('channel-new-btn')?.classList.add('hidden');
+  $('channel-edit-btn')?.classList.add('hidden');
   $('thread-magnus-btn')?.classList.toggle('hidden', !magnusAgentForContact(state.selected));
   renderContextGauge(c);   // ── context gauge ── ≥70% only; enabled iff idle
   updateChannelTargetBar();
@@ -2735,11 +2758,372 @@ function updateChannelTargetBar() {
     bar.classList.remove('targeted');
     const roomName = (room && room.name) || '#crew';
     const allText = room && room.kind === 'project'
-      ? `To: all ${liveCount > 0 ? liveCount + ' live' : members.length} in ${roomName}`
+      ? (members.length === 0
+        ? `No agents in ${roomName} yet — tap + to spawn one`
+        : `To: all ${liveCount > 0 ? liveCount + ' live' : members.length} in ${roomName}`)
       : `To: everyone in ${roomName}`;
     if (label.textContent !== allText) label.textContent = allText;
   }
 }
+
+/* ---------- Explicit Project Channel Builder & In-Channel Spawn ---------- */
+
+const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** @type {{
+ *   mode: 'create' | 'edit',
+ *   channelId: string | null,
+ *   channelName: string,
+ *   candidates: ProjectFolderCandidate[],
+ *   selectedFolders: Set<string>,
+ *   query: string,
+ *   loading: boolean,
+ *   submitting: boolean,
+ *   deleteArmed: boolean,
+ *   reqGen: number,
+ * }} */
+const projSheet = {
+  mode: 'create',
+  channelId: null,
+  channelName: '',
+  candidates: [],
+  selectedFolders: new Set(),
+  query: '',
+  loading: false,
+  submitting: false,
+  deleteArmed: false,
+  reqGen: 0,
+};
+
+/** @param {string} raw @returns {string} */
+function normalizeChannelSlug(raw) {
+  return (raw || '').trim().replace(/^#+/, '').toLowerCase();
+}
+
+/** @param {string} slug @returns {boolean} */
+function isValidChannelSlug(slug) {
+  return !!slug && slug !== 'crew' && PROJECT_SLUG_RE.test(slug);
+}
+
+function updateProjectChannelSubmitState() {
+  const nameIn = /** @type {HTMLInputElement | null} */ ($('project-channel-name'));
+  const submitBtn = /** @type {HTMLButtonElement | null} */ ($('project-channel-submit'));
+  const countEl = $('project-folder-count');
+  const n = projSheet.selectedFolders.size;
+  if (countEl) {
+    countEl.textContent = n > 0 ? `${n} selected` : '0 selected · pick ≥ 1';
+  }
+  if (submitBtn && nameIn) {
+    const slug = normalizeChannelSlug(nameIn.value);
+    submitBtn.disabled = projSheet.loading || projSheet.submitting ||
+      !isValidChannelSlug(slug) || n === 0;
+  }
+}
+
+function renderProjectFolderList() {
+  const list = $('project-folder-list');
+  if (!list) return;
+  list.textContent = '';
+
+  if (projSheet.loading) {
+    const note = document.createElement('p');
+    note.className = 'magnus-detail-note';
+    note.textContent = 'Loading allowlisted folders…';
+    list.appendChild(note);
+    updateProjectChannelSubmitState();
+    return;
+  }
+
+  const q = projSheet.query.trim().toLowerCase();
+  const filtered = projSheet.candidates.filter((c) => {
+    if (!q) return true;
+    return (c.name || '').toLowerCase().includes(q) ||
+      (c.display || '').toLowerCase().includes(q) ||
+      (c.directory || '').toLowerCase().includes(q);
+  });
+
+  if (!filtered.length) {
+    const empty = document.createElement('p');
+    empty.className = 'magnus-empty';
+    empty.textContent = q
+      ? 'No matching allowlisted folders.'
+      : 'No allowlisted workspace folders discovered.';
+    list.appendChild(empty);
+    updateProjectChannelSubmitState();
+    return;
+  }
+
+  for (const cand of filtered) {
+    const ownedByOther = !!(cand.assigned_channel_id &&
+      cand.assigned_channel_id !== projSheet.channelId);
+    const checked = projSheet.selectedFolders.has(cand.directory);
+
+    const row = document.createElement('label');
+    row.className = 'project-folder-row' + (ownedByOther ? ' assigned' : '') + (checked ? ' checked' : '');
+    row.dataset.folder = cand.directory;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = checked;
+    cb.disabled = ownedByOther || projSheet.submitting;
+    cb.addEventListener('change', () => {
+      if (cb.checked) projSheet.selectedFolders.add(cand.directory);
+      else projSheet.selectedFolders.delete(cand.directory);
+      row.classList.toggle('checked', cb.checked);
+      updateProjectChannelSubmitState();
+    });
+    row.appendChild(cb);
+
+    const body = document.createElement('span');
+    body.className = 'project-folder-body';
+    const top = document.createElement('span');
+    top.className = 'project-folder-top';
+    const title = document.createElement('span');
+    title.className = 'project-folder-name';
+    title.textContent = cand.name || cand.display || cand.directory;
+    top.appendChild(title);
+
+    if (cand.is_git_repo) {
+      const gitTag = document.createElement('span');
+      gitTag.className = 'magnus-tag';
+      gitTag.textContent = 'git';
+      top.appendChild(gitTag);
+    } else if (cand.is_container) {
+      const wsTag = document.createElement('span');
+      wsTag.className = 'magnus-tag';
+      wsTag.textContent = 'workspace';
+      top.appendChild(wsTag);
+    }
+    if (cand.active_agents > 0) {
+      const agTag = document.createElement('span');
+      agTag.className = 'magnus-tag';
+      agTag.textContent = `${cand.active_agents} live`;
+      top.appendChild(agTag);
+    }
+    if (ownedByOther) {
+      const ownTag = document.createElement('span');
+      ownTag.className = 'project-folder-assigned-tag';
+      ownTag.textContent = 'in ' + (cand.assigned_channel_name || 'another channel');
+      top.appendChild(ownTag);
+    }
+    body.appendChild(top);
+
+    const pathEl = document.createElement('span');
+    pathEl.className = 'project-folder-path';
+    pathEl.textContent = cand.display || cand.directory;
+    body.appendChild(pathEl);
+
+    row.appendChild(body);
+    list.appendChild(row);
+  }
+  updateProjectChannelSubmitState();
+}
+
+/** @param {Room | null} [existingRoom] */
+async function openProjectChannelSheet(existingRoom) {
+  const sheet = $('project-channel-sheet');
+  const titleEl = $('project-channel-title');
+  const nameIn = /** @type {HTMLInputElement | null} */ ($('project-channel-name'));
+  const searchIn = /** @type {HTMLInputElement | null} */ ($('project-folder-search'));
+  const errEl = $('project-channel-error');
+  const submitBtn = /** @type {HTMLButtonElement | null} */ ($('project-channel-submit'));
+  const delBtn = /** @type {HTMLButtonElement | null} */ ($('project-channel-delete'));
+  if (!sheet || !titleEl || !nameIn || !searchIn || !errEl || !submitBtn || !delBtn) return;
+
+  const isEdit = !!(existingRoom && existingRoom.kind === 'project');
+  projSheet.mode = isEdit ? 'edit' : 'create';
+  projSheet.channelId = isEdit && existingRoom ? existingRoom.id : null;
+  projSheet.channelName = isEdit && existingRoom ? existingRoom.name : '';
+  projSheet.selectedFolders = new Set(
+    isEdit && existingRoom
+      ? (Array.isArray(existingRoom.folders) && existingRoom.folders.length
+        ? existingRoom.folders
+        : (existingRoom.directory ? [existingRoom.directory] : []))
+      : [],
+  );
+  projSheet.candidates = [];
+  projSheet.query = '';
+  projSheet.loading = true;
+  projSheet.submitting = false;
+  projSheet.deleteArmed = false;
+  const gen = ++projSheet.reqGen;
+
+  titleEl.textContent = isEdit ? `Edit ${projSheet.channelName}` : 'New project channel';
+  nameIn.value = isEdit ? normalizeChannelSlug(projSheet.channelName) : '';
+  searchIn.value = '';
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+  submitBtn.textContent = isEdit ? 'Save changes' : 'Create channel';
+  delBtn.classList.toggle('hidden', !isEdit);
+  delBtn.classList.remove('confirm');
+  delBtn.disabled = false;
+  delBtn.textContent = 'Delete channel';
+
+  renderProjectFolderList();
+  openModal(sheet, nameIn);
+
+  const res = await boundedJSON('/api/projects');
+  if (gen !== projSheet.reqGen || sheet.classList.contains('hidden')) return;
+  projSheet.loading = false;
+  if (!res || !res.response || !res.response.ok || !res.data) {
+    errEl.textContent = 'Couldn’t load allowlisted folders from Bridge.';
+    errEl.classList.remove('hidden');
+    renderProjectFolderList();
+    return;
+  }
+  projSheet.candidates = Array.isArray(res.data.candidates) ? res.data.candidates : [];
+  if (isEdit && Array.isArray(res.data.channels)) {
+    const ch = res.data.channels.find((c) => c.id === projSheet.channelId);
+    if (ch) {
+      if (ch.slug) nameIn.value = ch.slug;
+      if (Array.isArray(ch.folders)) projSheet.selectedFolders = new Set(ch.folders);
+    }
+  }
+  renderProjectFolderList();
+}
+
+function closeProjectChannelSheet() {
+  projSheet.reqGen++;
+  projSheet.submitting = false;
+  projSheet.deleteArmed = false;
+  closeModal($('project-channel-sheet'));
+}
+
+/** @param {any} data */
+function applyProjectMutationResponse(data) {
+  if (data && Array.isArray(data.rooms)) {
+    state.rooms = data.rooms;
+  }
+  renderList();
+  renderMagnus();
+  if (state.view === 'thread') updateThreadHeader();
+}
+
+/** @param {SubmitEvent} e */
+async function handleProjectChannelSubmit(e) {
+  e.preventDefault();
+  if (projSheet.submitting || projSheet.loading) return;
+  const nameIn = /** @type {HTMLInputElement | null} */ ($('project-channel-name'));
+  const errEl = $('project-channel-error');
+  if (!nameIn || !errEl) return;
+
+  const showErr = (msg) => {
+    errEl.textContent = msg;
+    errEl.classList.remove('hidden');
+  };
+
+  const slug = normalizeChannelSlug(nameIn.value);
+  if (!isValidChannelSlug(slug)) {
+    showErr('Channel name must be lowercase letters, numbers, and hyphens (1–40 chars, not “crew”).');
+    return;
+  }
+  const folders = Array.from(projSheet.selectedFolders);
+  if (!folders.length) {
+    showErr('Select at least one allowlisted folder for this channel.');
+    return;
+  }
+
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+  projSheet.submitting = true;
+  updateProjectChannelSubmitState();
+
+  const payload = projSheet.mode === 'edit'
+    ? { action: 'update', id: projSheet.channelId, name: slug, folders }
+    : { action: 'create', name: slug, folders };
+  const res = await api('/api/projects', payload);
+  projSheet.submitting = false;
+  const data = res ? await res.json().catch(() => null) : null;
+  if (!res || !res.ok) {
+    const code = data && data.error;
+    if (code === 'folder-already-assigned') {
+      const conflict = data && data.conflict_channel ? ` (${data.conflict_channel})` : '';
+      showErr(`One of those folders already belongs to another channel${conflict}.`);
+    } else if (code === 'name-conflict') {
+      showErr(`Channel #${slug} already exists.`);
+    } else if (code === 'invalid-folder') {
+      showErr('Selected folder is not in Bridge’s allowlisted workspace folders.');
+    } else {
+      showErr((data && data.message) || 'Couldn’t save project channel.');
+    }
+    updateProjectChannelSubmitState();
+    return;
+  }
+
+  const createdChannel = data && data.channel;
+  const wasCreate = projSheet.mode === 'create';
+  applyProjectMutationResponse(data);
+  closeProjectChannelSheet();
+  if (!(data && Array.isArray(data.rooms))) void refreshStatus();
+  if (wasCreate && createdChannel && createdChannel.id) {
+    flashToast(`Created ${createdChannel.name || ('#' + slug)}`);
+    navigateToThread(createdChannel.id);
+  } else {
+    flashToast(`Updated #${slug}`);
+  }
+}
+
+async function handleProjectChannelDelete() {
+  if (projSheet.mode !== 'edit' || !projSheet.channelId || projSheet.submitting) return;
+  const delBtn = /** @type {HTMLButtonElement | null} */ ($('project-channel-delete'));
+  const errEl = $('project-channel-error');
+  if (!delBtn || !errEl) return;
+
+  if (!projSheet.deleteArmed) {
+    projSheet.deleteArmed = true;
+    delBtn.classList.add('confirm');
+    delBtn.textContent = `Tap again to delete ${projSheet.channelName || 'channel'}`;
+    return;
+  }
+
+  const deletingId = projSheet.channelId;
+  const deletingName = projSheet.channelName || 'channel';
+  projSheet.submitting = true;
+  delBtn.disabled = true;
+  updateProjectChannelSubmitState();
+
+  const res = await api('/api/projects', { action: 'delete', id: deletingId });
+  projSheet.submitting = false;
+  const data = res ? await res.json().catch(() => null) : null;
+  if (!res || !res.ok) {
+    projSheet.deleteArmed = false;
+    delBtn.disabled = false;
+    delBtn.classList.remove('confirm');
+    delBtn.textContent = 'Delete channel';
+    errEl.textContent = (data && data.message) || 'Couldn’t delete channel.';
+    errEl.classList.remove('hidden');
+    updateProjectChannelSubmitState();
+    return;
+  }
+
+  const wasOpen = state.view === 'thread' && state.selected === deletingId;
+  applyProjectMutationResponse(data);
+  closeProjectChannelSheet();
+  if (!(data && Array.isArray(data.rooms))) void refreshStatus();
+  if (wasOpen) navigateToList();
+  flashToast(`Deleted ${deletingName}`);
+}
+
+$('new-channel-btn')?.addEventListener('click', () => { void openProjectChannelSheet(null); });
+$('channel-edit-btn')?.addEventListener('click', () => {
+  const room = roomById(state.selected);
+  if (room && room.kind === 'project') void openProjectChannelSheet(room);
+});
+$('channel-new-btn')?.addEventListener('click', () => {
+  const room = roomById(state.selected);
+  if (room && room.kind === 'project') openCreateSheetForRoom(room);
+});
+$('project-channel-close')?.addEventListener('click', closeProjectChannelSheet);
+$('project-channel-backdrop')?.addEventListener('click', closeProjectChannelSheet);
+$('project-channel-form')?.addEventListener('submit', (e) => {
+  void handleProjectChannelSubmit(/** @type {SubmitEvent} */ (e));
+});
+$('project-channel-delete')?.addEventListener('click', () => { void handleProjectChannelDelete(); });
+$('project-channel-name')?.addEventListener('input', updateProjectChannelSubmitState);
+$('project-folder-search')?.addEventListener('input', (e) => {
+  projSheet.query = /** @type {HTMLInputElement} */ (e.target).value;
+  renderProjectFolderList();
+});
 
 $('channel-mention-btn')?.addEventListener('click', () => {
   if (!isRoomId(state.selected)) return;
@@ -3367,7 +3751,7 @@ $('select-export').addEventListener('click', async () => {
    same quiet register, its own element so the modules stay uncoupled). */
 let toastTimer = null;
 /** @param {string} text */
-function flashToast(text) {
+export function flashToast(text) {
   let el = document.getElementById('app-toast');
   if (!el) {
     el = document.createElement('div');
@@ -3533,6 +3917,7 @@ document.addEventListener('keydown', (e) => {
     closeForwardSheet();
     closeTermSheet();
     closeReplyThread();
+    closeProjectChannelSheet();
   }
 });
 

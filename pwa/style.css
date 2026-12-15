@@ -553,7 +553,9 @@ header {
   white-space: nowrap;
 }
 
-/* live terminal peek + magnus inspector + interrupt — quiet header controls */
+/* live terminal peek + magnus inspector + channel actions + interrupt — quiet header controls */
+#channel-new-btn,
+#channel-edit-btn,
 #thread-magnus-btn,
 #term-btn,
 #stop-btn {
@@ -567,6 +569,14 @@ header {
   height: 44px;
   padding: 4px 6px;
 }
+#channel-new-btn {
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--accent);
+}
+#channel-new-btn:disabled { opacity: 0.4; }
+#channel-edit-btn { font-size: 17px; }
+#channel-edit-btn:active { color: var(--accent); }
 #thread-magnus-btn { font-size: 17px; }
 #thread-magnus-btn:active { color: var(--accent); }
 #term-btn {
@@ -3044,4 +3054,134 @@ footer {
   color: var(--danger, #c0392b);
   font-size: 13px;
   font-weight: 600;
+}
+
+/* ---- Explicit Project Channels ---- */
+
+.list-new-channel-btn {
+  flex: none;
+  min-width: 44px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--pill-bg);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+}
+.list-new-channel-btn:active {
+  background: var(--surface);
+}
+
+.project-channel-panel {
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
+}
+.project-channel-panel .magnus-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.project-channel-hint {
+  margin: -4px 0 2px;
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.35;
+}
+.project-folder-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-folder-count {
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 600;
+}
+.project-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 38dvh;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+.project-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--ground);
+  cursor: pointer;
+}
+.project-folder-row.checked {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.project-folder-row.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.project-folder-row input[type="checkbox"] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+}
+.project-folder-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.project-folder-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-folder-meta {
+  font-size: 11.5px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-folder-assigned-tag {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--pill-bg);
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+.project-channel-delete-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--pill-bg);
+  color: var(--danger, #c0392b);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.project-channel-delete-btn.confirm {
+  border-color: var(--danger, #c0392b);
+  background: var(--danger, #c0392b);
+  color: #fff;
 }

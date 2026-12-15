@@ -11,7 +11,7 @@
 import {
   $, state, openModal, closeModal, boundedJSON,
   navigateToThread, navigateToList, navigateToMagnus, isValidTarget,
-  updateThreadHeader,
+  updateThreadHeader, flashToast,
 } from './app.js';
 import { structuredMarkdown } from './textformat.js';
 
@@ -110,6 +110,7 @@ const magnus = {
   /** @type {string | null} */
   projectFilter: null,
   archivedExpanded: false,
+  reposExpanded: false,
   reviewReqGen: 0,
   /** @type {string | null} */
   openReviewId: null,
@@ -433,6 +434,56 @@ function relativeAge(iso) {
 function shortDir(dir) {
   if (!dir) return '';
   return dir.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
+}
+
+/** @param {string | null | undefined} dir */
+function normDir(dir) {
+  return shortDir(dir).replace(/\/+$/, '');
+}
+
+/** @param {Room | null | undefined} room @returns {string[]} */
+function roomFolders(room) {
+  if (!room) return [];
+  if (Array.isArray(room.folders) && room.folders.length) return room.folders;
+  return room.directory ? [room.directory] : [];
+}
+
+/** @param {Room | null | undefined} room @returns {MagnusProject[]} */
+function projectsMatchingRoom(room) {
+  if (!room || !magnus.snapshot.available) return [];
+  const targets = new Set(roomFolders(room).map(normDir).filter(Boolean));
+  if (!targets.size) return [];
+  return magnus.snapshot.projects
+    .filter((p) => targets.has(normDir(p.directory)))
+    .sort(sortProjects);
+}
+
+/** @param {Room | null | undefined} room @returns {boolean} */
+export function canSpawnInRoom(room) {
+  return !!(room && room.kind === 'project' && projectsMatchingRoom(room).length > 0);
+}
+
+/** @returns {boolean} */
+export function hasInflightMagnusIntent() {
+  return !!magnus.inflightIntent;
+}
+
+/** @param {Room | null | undefined} room */
+export function openCreateSheetForRoom(room) {
+  if (!room || room.kind !== 'project') return;
+  if (magnus.inflightIntent) {
+    flashToast('Finish or check the pending Magnus action first');
+    return;
+  }
+  const matched = projectsMatchingRoom(room);
+  if (!matched.length) {
+    flashToast(`No spawnable Magnus folder matched for ${room.name || 'this channel'}`);
+    return;
+  }
+  openCreateSheet(matched[0].id, {
+    allowedProjects: matched,
+    title: `New agent in ${room.name || 'channel'}`,
+  });
 }
 
 /** @param {string | null | undefined} reason */
@@ -1023,100 +1074,142 @@ function renderArchivedDisclosure(root, archived, forceOpen) {
   root.appendChild(details);
 }
 
+/** @param {MagnusProject} proj */
+function makeProjectCard(proj) {
+  const selected = magnus.projectFilter === proj.id;
+  const card = document.createElement('div');
+  card.className = 'magnus-card magnus-project-card' + (selected ? ' active' : '');
+  card.dataset.projectId = proj.id;
+
+  const main = document.createElement('button');
+  main.type = 'button';
+  main.className = 'magnus-project-main';
+  main.setAttribute('aria-pressed', selected ? 'true' : 'false');
+  main.addEventListener('click', () => {
+    magnus.projectFilter = selected ? null : proj.id;
+    renderMagnus();
+  });
+
+  const top = document.createElement('div');
+  top.className = 'magnus-card-top';
+  const name = document.createElement('span');
+  name.className = 'magnus-card-name';
+  name.textContent = proj.name || shortDir(proj.directory);
+  top.appendChild(name);
+
+  const counts = document.createElement('span');
+  counts.className = 'magnus-tag';
+  counts.textContent = proj.agent_count > 0
+    ? `${proj.active_count}/${proj.agent_count} active`
+    : '0 agents';
+  top.appendChild(counts);
+
+  if (proj.attention_count > 0) {
+    const attn = document.createElement('span');
+    attn.className = 'magnus-tag magnus-tag-attn';
+    attn.textContent = `! ${proj.attention_count}`;
+    top.appendChild(attn);
+  }
+  main.appendChild(top);
+
+  const meta = document.createElement('div');
+  meta.className = 'magnus-card-meta';
+  const parts = [shortDir(proj.directory)];
+  if (proj.coord && proj.coord.available) {
+    parts.push(`coord: ${proj.coord.active_work_count} active · ${proj.coord.decision_count} decisions · ${proj.coord.discovery_count} notes`);
+  }
+  meta.textContent = parts.filter(Boolean).join(' · ');
+  main.appendChild(meta);
+  card.appendChild(main);
+
+  const actions = document.createElement('div');
+  actions.className = 'magnus-project-actions';
+  const pNorm = normDir(proj.directory);
+  const projRoom = state.rooms.find((r) =>
+    r.kind === 'project' && roomFolders(r).some((f) => normDir(f) === pNorm));
+  if (projRoom) {
+    const chanBtn = document.createElement('button');
+    chanBtn.type = 'button';
+    chanBtn.className = 'magnus-project-btn';
+    chanBtn.dataset.action = 'open_project_channel';
+    chanBtn.textContent = projRoom.name;
+    chanBtn.setAttribute('aria-label', `Open channel ${projRoom.name}`);
+    chanBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      navigateToThread(projRoom.id);
+    });
+    actions.appendChild(chanBtn);
+  }
+  const newInProj = document.createElement('button');
+  newInProj.type = 'button';
+  newInProj.className = 'magnus-project-btn';
+  newInProj.dataset.action = 'new_in_project';
+  newInProj.textContent = '+ New';
+  newInProj.disabled = !!magnus.inflightIntent;
+  newInProj.setAttribute('aria-label', `New agent in ${proj.name || shortDir(proj.directory)}`);
+  newInProj.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openCreateSheet(proj.id);
+  });
+  actions.appendChild(newInProj);
+  card.appendChild(actions);
+
+  return card;
+}
+
 /** @param {HTMLElement} root @param {MagnusProject[]} projects */
 function renderProjectSection(root, projects) {
-  const sec = document.createElement('section');
-  sec.className = 'magnus-section';
-  const h = document.createElement('h2');
-  h.className = 'magnus-section-title';
-  h.textContent = `Projects (${projects.length})`;
-  sec.appendChild(h);
+  const activeProjects = projects.filter((p) => p.agent_count > 0);
+  const otherRepos = projects.filter((p) => p.agent_count === 0);
 
-  const list = document.createElement('div');
-  list.className = 'magnus-cards';
-  for (const proj of projects) {
-    const selected = magnus.projectFilter === proj.id;
-    const card = document.createElement('div');
-    card.className = 'magnus-card magnus-project-card' + (selected ? ' active' : '');
-    card.dataset.projectId = proj.id;
+  if (activeProjects.length) {
+    const sec = document.createElement('section');
+    sec.className = 'magnus-section';
+    const h = document.createElement('h2');
+    h.className = 'magnus-section-title';
+    h.textContent = `Projects (${activeProjects.length})`;
+    sec.appendChild(h);
 
-    const main = document.createElement('button');
-    main.type = 'button';
-    main.className = 'magnus-project-main';
-    main.setAttribute('aria-pressed', selected ? 'true' : 'false');
-    main.addEventListener('click', () => {
-      magnus.projectFilter = selected ? null : proj.id;
-      renderMagnus();
-    });
-
-    const top = document.createElement('div');
-    top.className = 'magnus-card-top';
-    const name = document.createElement('span');
-    name.className = 'magnus-card-name';
-    name.textContent = proj.name || shortDir(proj.directory);
-    top.appendChild(name);
-
-    const counts = document.createElement('span');
-    counts.className = 'magnus-tag';
-    counts.textContent = `${proj.active_count}/${proj.agent_count} active`;
-    top.appendChild(counts);
-
-    if (proj.attention_count > 0) {
-      const attn = document.createElement('span');
-      attn.className = 'magnus-tag magnus-tag-attn';
-      attn.textContent = `! ${proj.attention_count}`;
-      top.appendChild(attn);
-    }
-    main.appendChild(top);
-
-    const meta = document.createElement('div');
-    meta.className = 'magnus-card-meta';
-    const parts = [shortDir(proj.directory)];
-    if (proj.coord && proj.coord.available) {
-      parts.push(`coord: ${proj.coord.active_work_count} active · ${proj.coord.decision_count} decisions · ${proj.coord.discovery_count} notes`);
-    }
-    meta.textContent = parts.filter(Boolean).join(' · ');
-    main.appendChild(meta);
-    card.appendChild(main);
-
-    const actions = document.createElement('div');
-    actions.className = 'magnus-project-actions';
-    const projRoom = state.rooms.find((r) =>
-      r.kind === 'project' && (
-        (r.directory && proj.directory && shortDir(r.directory) === shortDir(proj.directory)) ||
-        (r.name && proj.name && r.name.toLowerCase() === '#' + proj.name.toLowerCase())
-      ));
-    if (projRoom) {
-      const chanBtn = document.createElement('button');
-      chanBtn.type = 'button';
-      chanBtn.className = 'magnus-project-btn';
-      chanBtn.dataset.action = 'open_project_channel';
-      chanBtn.textContent = projRoom.name;
-      chanBtn.setAttribute('aria-label', `Open channel ${projRoom.name}`);
-      chanBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        navigateToThread(projRoom.id);
-      });
-      actions.appendChild(chanBtn);
-    }
-    const newInProj = document.createElement('button');
-    newInProj.type = 'button';
-    newInProj.className = 'magnus-project-btn';
-    newInProj.dataset.action = 'new_in_project';
-    newInProj.textContent = '+ New';
-    newInProj.disabled = !!magnus.inflightIntent;
-    newInProj.setAttribute('aria-label', `New agent in ${proj.name || shortDir(proj.directory)}`);
-    newInProj.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openCreateSheet(proj.id);
-    });
-    actions.appendChild(newInProj);
-    card.appendChild(actions);
-
-    list.appendChild(card);
+    const list = document.createElement('div');
+    list.className = 'magnus-cards';
+    for (const proj of activeProjects) list.appendChild(makeProjectCard(proj));
+    sec.appendChild(list);
+    root.appendChild(sec);
   }
-  sec.appendChild(list);
-  root.appendChild(sec);
+
+  if (otherRepos.length) {
+    const details = document.createElement('details');
+    details.className = 'magnus-section magnus-archived-details magnus-repos-details';
+    const shouldOpen = activeProjects.length === 0 || magnus.reposExpanded;
+    if (shouldOpen) details.setAttribute('open', '');
+
+    const summary = document.createElement('summary');
+    summary.className = 'magnus-archived-summary';
+    const title = document.createElement('span');
+    const sample = otherRepos.slice(0, 3).map((p) => p.name || shortDir(p.directory)).filter(Boolean).join(', ');
+    title.textContent = (!shouldOpen && sample)
+      ? `Available repos (${otherRepos.length}) · ${sample}${otherRepos.length > 3 ? '…' : ''}`
+      : `Available repos (${otherRepos.length})`;
+    const chev = document.createElement('span');
+    chev.className = 'magnus-archived-chevron';
+    chev.setAttribute('aria-hidden', 'true');
+    chev.textContent = '▸';
+    summary.appendChild(title);
+    summary.appendChild(chev);
+    details.appendChild(summary);
+
+    details.addEventListener('toggle', () => {
+      if (activeProjects.length > 0) {
+        magnus.reposExpanded = details.open;
+      }
+    });
+
+    const list = document.createElement('div');
+    list.className = 'magnus-cards';
+    for (const proj of otherRepos) list.appendChild(makeProjectCard(proj));
+    details.appendChild(list);
+    root.appendChild(details);
+  }
 }
 
 /* ---------- Agent Detail Sheet ---------- */
@@ -1369,6 +1462,15 @@ function recordReceipt(receipt) {
   renderMagnus();
   if (!wasTerminal && receipt.status === 'applied') {
     void refreshMagnus();
+  }
+  if (!wasTerminal && receipt.action === 'create_agent' && state.view === 'thread') {
+    if (receipt.status === 'applied') {
+      flashToast('Agent created — connecting to channel…');
+    } else if (receipt.status === 'rejected' || receipt.status === 'expired') {
+      flashToast(receipt.error ? `Create agent failed: ${receipt.error}` : `Create agent ${receipt.status}.`);
+    } else if (receipt.status === 'indeterminate') {
+      flashToast('Create outcome unknown — check Magnus before retrying.');
+    }
   }
 }
 
@@ -1693,9 +1795,10 @@ function setCreateProvider(prov) {
   });
 }
 
-/** @param {string | Event} [preferredProjectId] */
-function openCreateSheet(preferredProjectId) {
+/** @param {string | Event} [preferredProjectId] @param {{allowedProjects?: MagnusProject[], title?: string}} [opts] */
+function openCreateSheet(preferredProjectId, opts) {
   const sheet = $('magnus-create-sheet');
+  const titleEl = $('magnus-create-title');
   const select = /** @type {HTMLSelectElement | null} */ ($('magnus-create-project'));
   const nameIn = /** @type {HTMLInputElement | null} */ ($('magnus-create-name'));
   const taskIn = /** @type {HTMLTextAreaElement | null} */ ($('magnus-create-task'));
@@ -1703,8 +1806,14 @@ function openCreateSheet(preferredProjectId) {
   const submitBtn = /** @type {HTMLButtonElement | null} */ ($('magnus-create-submit'));
   if (!sheet || !select || !nameIn || !taskIn || !errEl || !submitBtn) return;
 
+  if (titleEl) {
+    titleEl.textContent = (opts && opts.title) ? opts.title : 'New agent';
+  }
   select.textContent = '';
-  const sortedProjs = magnus.snapshot.projects.slice().sort(sortProjects);
+  const sourceProjs = (opts && Array.isArray(opts.allowedProjects) && opts.allowedProjects.length)
+    ? opts.allowedProjects
+    : magnus.snapshot.projects;
+  const sortedProjs = sourceProjs.slice().sort(sortProjects);
   for (const proj of sortedProjs) {
     const opt = document.createElement('option');
     opt.value = proj.id;
@@ -1715,14 +1824,15 @@ function openCreateSheet(preferredProjectId) {
   if (wantId && sortedProjs.some((p) => p.id === wantId)) {
     select.value = wantId;
   }
+  select.disabled = !!(opts && Array.isArray(opts.allowedProjects) && sortedProjs.length === 1);
   nameIn.value = '';
   taskIn.value = '';
   errEl.textContent = '';
   errEl.classList.add('hidden');
   magnus.createSubmitting = false;
-  submitBtn.disabled = magnus.snapshot.projects.length === 0;
+  submitBtn.disabled = sortedProjs.length === 0;
   setCreateProvider(magnus.createProvider || 'claude');
-  openModal(sheet, $('magnus-create-project'));
+  openModal(sheet, select.disabled ? nameIn : select);
 }
 
 function closeCreateSheet() {
@@ -1782,6 +1892,11 @@ async function handleCreateSubmit(e) {
     // outbound request in the recovery bar so the user cannot accidentally mint
     // a second client_id and duplicate the agent.
     closeCreateSheet();
+    if (state.view === 'thread') {
+      flashToast(result.ambiguous
+        ? 'Agent start response lost — check status in Magnus before retrying'
+        : `Starting ${magnus.createProvider} agent…`);
+    }
   } else {
     showErr(result.error || 'Couldn’t start agent.');
   }

@@ -78,7 +78,8 @@ export function renderList() {
   // line with nobody in it) would only bury the "use bridge" hint. Once there's
   // at least one contact, the room joins the roster and sorts by activity like
   // any other row.
-  if (!state.contacts.length) {
+  const explicitProjects = state.rooms.filter((r) => r.kind === 'project');
+  if (!state.contacts.length && !explicitProjects.length) {
     list.innerHTML = '';
     const title = empty.querySelector('.empty-title');
     const detail = empty.querySelector('p:not(.empty-title)');
@@ -97,13 +98,15 @@ export function renderList() {
   }
   empty.classList.add('hidden');
   const rows = state.contacts.slice();
-  for (const r of state.rooms) {
+  const visibleRooms = state.contacts.length ? state.rooms : explicitProjects;
+  for (const r of visibleRooms) {
     rows.push({
       id: r.id,
       name: r.name,
       room: true,
       kind: r.kind,
       directory: r.directory,
+      folders: r.folders,
       members: r.members,
     });
   }
@@ -187,7 +190,12 @@ function makeRoomRow(room) {
     nameLine.appendChild(name);
     const countBadge = document.createElement('span');
     countBadge.className = 'transport-badge';
-    countBadge.textContent = liveCount > 0 ? `${liveCount} live` : `${memberContacts.length} agents`;
+    const folderCount = Array.isArray(room.folders) ? room.folders.length : (room.directory ? 1 : 0);
+    countBadge.textContent = liveCount > 0
+      ? `${liveCount} live`
+      : (memberContacts.length > 0
+        ? `${memberContacts.length} agents`
+        : (folderCount > 1 ? `${folderCount} folders` : '0 agents'));
     nameLine.appendChild(countBadge);
     top.appendChild(nameLine);
   } else {
@@ -205,9 +213,17 @@ function makeRoomRow(room) {
 
   const st = document.createElement('span');
   st.className = 'row-status';
-  st.textContent = isProject
-    ? (memberContacts.map((c) => c.name).join(', ') || 'project channel')
-    : 'everyone — party line';
+  if (isProject) {
+    const folderNames = (Array.isArray(room.folders) && room.folders.length
+      ? room.folders
+      : (room.directory ? [room.directory] : []))
+      .map((f) => String(f).replace(/\/+$/, '').split('/').pop() || f)
+      .join(', ');
+    st.textContent = memberContacts.map((c) => c.name).join(', ') ||
+      (folderNames ? `${folderNames} · tap + inside to spawn` : 'project channel');
+  } else {
+    st.textContent = 'everyone — party line';
+  }
   main.appendChild(st);
 
   const bottom = document.createElement('span');
