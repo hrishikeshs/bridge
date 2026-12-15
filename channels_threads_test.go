@@ -23,7 +23,9 @@ func TestProjectChannelsMentionRoutingAndThreadedTurnBinding(t *testing.T) {
 	authConfig.UserMention = "Hrishi"
 	events = nil
 	eventCounter = 0
+	resetProjectsForTest([]string{})
 	t.Cleanup(func() {
+		resetProjectsForTest(nil)
 		registry = oldRegistry
 		eventsMu.Lock()
 		events = oldEvents
@@ -45,8 +47,25 @@ func TestProjectChannelsMentionRoutingAndThreadedTurnBinding(t *testing.T) {
 		registry.contacts[c.ID] = c
 	}
 
+	// Pure explicit channels: before creating any channel, even 3 agents sharing
+	// owDir produce ONLY #crew (no auto-guessed #options-whisper or #magnus).
+	if initial := roomList(); len(initial) != 1 || initial[0].ID != roomCrewID {
+		t.Fatalf("initial roomList() before explicit channel creation = %+v, want only #crew", initial)
+	}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"action":  "create",
+		"name":    "#options-whisper",
+		"folders": []string{owDir},
+	})
+	createW := httptest.NewRecorder()
+	handleProjectsPost(createW, httptest.NewRequest(http.MethodPost, "/api/projects", bytes.NewReader(createBody)), "hrishi@test")
+	if createW.Code != http.StatusOK {
+		t.Fatalf("create explicit #options-whisper = %d %s", createW.Code, createW.Body.String())
+	}
+
 	rooms := roomList()
-	// #crew + #options-whisper (3 members); #magnus has only 1 non-Magnus contact so excluded.
+	// #crew + explicit #options-whisper (3 members); ludwig's magDir has no channel.
 	if len(rooms) != 2 || rooms[0].ID != roomCrewID || rooms[1].Name != "#options-whisper" || rooms[1].Kind != "project" {
 		t.Fatalf("roomList() = %+v", rooms)
 	}

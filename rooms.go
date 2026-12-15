@@ -8,15 +8,14 @@ package main
 // registry.Resolve returns nil for it, keeping pane-keyed endpoints
 // (approve/interrupt) refusing room IDs by construction.
 //
-// Project channels ("room:project:<hash12>", display "#<slug>") are derived
-// automatically from registered contacts' working directories (2+ agents in a
-// project directory, or 1+ bridged agent in an exported Magnus project),
-// letting the phone watch all 2–4 agents in a project advance together,
-// target specific agents via @-mentions, and hold threaded sub-conversations.
+// Project channels ("room:project:<id>", display "#<slug>") are pure explicit
+// user-created channels persisted in ~/.bridge/projects.json (projects.go),
+// letting the phone watch all 2–4 agents in a project's allowlisted folder(s)
+// advance together, target specific agents via @-mentions, hold threaded
+// sub-conversations, and spawn new agents directly into empty channels.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,13 +42,57 @@ func isRoomTarget(to string) bool {
 }
 
 // roomInfo is the shape /api/status advertises so the phone renders both #crew
-// and per-project channels without hardcoding IDs, names, or membership.
+// and explicit per-project channels without hardcoding IDs, names, or membership.
 type roomInfo struct {
 	ID        string   `json:"id"`
 	Name      string   `json:"name"`
 	Kind      string   `json:"kind,omitempty"`
 	Directory string   `json:"directory,omitempty"`
+	Folders   []string `json:"folders,omitempty"`
 	Members   []string `json:"members,omitempty"`
+}
+
+// MarshalJSON keeps #crew compact ({"id":"room:crew","name":"#crew"}) while
+// guaranteeing that every kind:"project" room always carries non-null JSON
+// arrays for "folders" and "members" (even at 0 members, so Array.isArray
+// checks in the PWA never fall back to the whole #crew roster).
+func (r roomInfo) MarshalJSON() ([]byte, error) {
+	if r.Kind == "project" {
+		folders := r.Folders
+		if folders == nil {
+			folders = []string{}
+		}
+		members := r.Members
+		if members == nil {
+			members = []string{}
+		}
+		return json.Marshal(struct {
+			ID        string   `json:"id"`
+			Name      string   `json:"name"`
+			Kind      string   `json:"kind"`
+			Directory string   `json:"directory,omitempty"`
+			Folders   []string `json:"folders"`
+			Members   []string `json:"members"`
+		}{
+			ID:        r.ID,
+			Name:      r.Name,
+			Kind:      r.Kind,
+			Directory: r.Directory,
+			Folders:   folders,
+			Members:   members,
+		})
+	}
+	return json.Marshal(struct {
+		ID      string   `json:"id"`
+		Name    string   `json:"name"`
+		Kind    string   `json:"kind,omitempty"`
+		Members []string `json:"members,omitempty"`
+	}{
+		ID:      r.ID,
+		Name:    r.Name,
+		Kind:    r.Kind,
+		Members: r.Members,
+	})
 }
 
 func canonicalProjectDir(dir string) string {
@@ -73,111 +116,44 @@ func canonicalProjectDir(dir string) string {
 	return d
 }
 
-var nonSlugRe = regexp.MustCompile(`[^a-z0-9]+`)
-
-func projectSlugBase(dir string) string {
-	base := strings.ToLower(filepath.Base(dir))
-	slug := strings.Trim(nonSlugRe.ReplaceAllString(base, "-"), "-")
-	if slug == "" || slug == "crew" {
-		return "project"
-	}
-	return slug
-}
-
-func projectRoomID(canonicalDir string) string {
-	sum := sha256.Sum256([]byte(canonicalDir))
-	return roomProjectPrefix + hex.EncodeToString(sum[:6])
-}
-
-func magnusProjectDirs() map[string]bool {
-	out := map[string]bool{}
-	magnusMu.RLock()
-	projs := magnusView.Projects
-	lease := magnusView.Lease
-	magnusMu.RUnlock()
-	if lease == "" {
-		return out
-	}
-	for _, p := range projs {
-		if d := canonicalProjectDir(p.Directory); d != "" {
-			out[d] = true
-		}
-	}
-	return out
-}
-
-// roomList returns #crew followed by all active project channels.
-// A directory qualifies as a project channel when >=2 registered contacts share
-// it, or when >=1 registered contact lives in an exported Magnus project
-// directory (excluding bare $HOME unless >=2 contacts share $HOME).
+// roomList returns #crew followed by all explicit user-created project channels
+// (including channels that currently have 0 registered members). Bridge never
+// auto-guesses #<cwd> channels from contact working directories.
 func roomList() []roomInfo {
 	out := []roomInfo{{ID: roomCrewID, Name: roomCrewName}}
+	if len(snapshotProjectChannels()) == 0 {
+		return out
+	}
+	channels, _, containers := buildProjectsView()
 	roster := registry.Roster()
-	if len(roster) == 0 {
-		return out
-	}
-	homeDir := ""
-	if h, err := os.UserHomeDir(); err == nil {
-		homeDir = filepath.Clean(h)
-	}
-	magDirs := magnusProjectDirs()
 
-	type group struct {
-		dir     string
-		members []string
-	}
-	byDir := map[string]*group{}
+	membersByChannel := make(map[string][]string, len(channels))
 	for _, c := range roster {
-		d := canonicalProjectDir(c.Directory)
-		if d == "" {
-			continue
+		if ownerID := contactChannelOwner(c.Directory, channels, containers); ownerID != "" {
+			membersByChannel[ownerID] = append(membersByChannel[ownerID], c.ID)
 		}
-		g := byDir[d]
-		if g == nil {
-			g = &group{dir: d}
-			byDir[d] = g
-		}
-		g.members = append(g.members, c.ID)
 	}
 
-	var dirs []string
-	for d, g := range byDir {
-		isBareHome := homeDir != "" && d == homeDir
-		if len(g.members) >= 2 || (!isBareHome && len(g.members) >= 1 && magDirs[d]) {
-			sort.Strings(g.members)
-			dirs = append(dirs, d)
+	for _, ch := range channels {
+		members := membersByChannel[ch.ID]
+		if members == nil {
+			members = []string{}
+		} else {
+			sort.Strings(members)
 		}
-	}
-	sort.Strings(dirs)
-	if len(dirs) == 0 {
-		return out
-	}
-
-	slugCounts := map[string]int{}
-	for _, d := range dirs {
-		slugCounts[projectSlugBase(d)]++
-	}
-	usedNames := map[string]bool{roomCrewName: true}
-	for _, d := range dirs {
-		slug := projectSlugBase(d)
-		if slugCounts[slug] > 1 {
-			parent := strings.Trim(nonSlugRe.ReplaceAllString(strings.ToLower(filepath.Base(filepath.Dir(d))), "-"), "-")
-			if parent != "" && parent != "." && parent != "/" {
-				slug = parent + "-" + slug
-			}
+		primaryDir := ""
+		if len(ch.Folders) > 0 {
+			primaryDir = ch.Folders[0]
 		}
-		name := "#" + slug
-		if usedNames[name] {
-			id := projectRoomID(d)
-			name = "#" + slug + "-" + id[len(id)-4:]
-		}
-		usedNames[name] = true
+		folders := make([]string, len(ch.Folders))
+		copy(folders, ch.Folders)
 		out = append(out, roomInfo{
-			ID:        projectRoomID(d),
-			Name:      name,
+			ID:        ch.ID,
+			Name:      ch.Name,
 			Kind:      "project",
-			Directory: d,
-			Members:   byDir[d].members,
+			Directory: primaryDir,
+			Folders:   folders,
+			Members:   members,
 		})
 	}
 	return out
