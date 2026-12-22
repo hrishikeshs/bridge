@@ -1126,3 +1126,78 @@ test('Explicit channels: Magnus tab splits active Projects from collapsible Avai
     h.teardown();
   }
 });
+
+test('Model picker: populates per-provider models, omits model on Default, and sends chosen args.model', async () => {
+  const snap = sampleSnapshot({
+    models: {
+      claude: [
+        { id: 'claude-opus-5', label: 'claude-opus-5', default: true },
+        { id: 'sonnet', label: 'Claude Sonnet', default: false },
+      ],
+      codex: [
+        { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', default: false },
+        { id: 'gpt-5.6-luna', label: 'GPT-5.6-Luna', default: true },
+      ],
+      agy: [
+        { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', default: false },
+        { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)', default: true },
+      ],
+    },
+  });
+  const h = await loadApp({
+    url: 'http://localhost/#/magnus',
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: snap }),
+      '/api/magnus/intents': (call) => ({
+        status: 202,
+        body: {
+          receipt: {
+            intent_id: 'int-model-' + Math.random().toString(36).slice(2, 6),
+            client_id: call.body.client_id,
+            action: call.body.action,
+            status: 'applied',
+            agent_id: 'mag-1',
+          },
+        },
+      }),
+    },
+  });
+  try {
+    await h.flush();
+    await h.click('magnus-new-btn');
+
+    // Starts on Claude: Default shows configured Claude default, plus discovered Claude options.
+    const modelSel = h.$('magnus-create-model');
+    assert.equal(modelSel.value, '');
+    assert.match(modelSel.options[0].textContent, /Default \(claude-opus-5\)/);
+    assert.deepEqual(
+      Array.from(modelSel.options).map((o) => o.value),
+      ['', 'claude-opus-5', 'sonnet'],
+    );
+
+    // Submitting with Default omits args.model.
+    h.$('magnus-create-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+    await h.flush();
+    const defaultCall = h.lastCallTo('/api/magnus/intents');
+    assert.equal(defaultCall.body.args.provider, 'claude');
+    assert.equal('model' in defaultCall.body.args, false, 'Default omits args.model');
+
+    // Reopen, switch to Antigravity, choose Gemini Neon (High), submit -> sends exact args.model.
+    await h.click('magnus-new-btn');
+    await h.click(h.qs('#magnus-create-providers [data-provider="agy"]'));
+    assert.match(modelSel.options[0].textContent, /Default \(Gemini Carbon \(High\)\)/);
+    assert.deepEqual(
+      Array.from(modelSel.options).map((o) => o.value),
+      ['', 'gemini-4-neon-high', 'gemini-4-carbon-high'],
+    );
+    modelSel.value = 'gemini-4-neon-high';
+    h.dispatch('change', modelSel);
+    h.$('magnus-create-form').dispatchEvent(new h.win.Event('submit', { bubbles: true, cancelable: true }));
+    await h.flush();
+    const agyCall = h.lastCallTo('/api/magnus/intents');
+    assert.equal(agyCall.body.args.provider, 'agy');
+    assert.equal(agyCall.body.args.model, 'gemini-4-neon-high');
+  } finally {
+    h.teardown();
+  }
+});

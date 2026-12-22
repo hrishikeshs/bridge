@@ -289,10 +289,12 @@ func magnusIntentSnapshotTarget(action string, raw json.RawMessage, view magnusP
 			Provider       string `json:"provider"`
 			Name           string `json:"name,omitempty"`
 			InitialMessage string `json:"initial_message,omitempty"`
+			Model          string `json:"model,omitempty"`
 		}
 		if decodeMagnusIntentArgs(raw, &args) != nil || !validMagnusID(args.ProjectID) ||
 			(args.Provider != "claude" && args.Provider != "codex" && args.Provider != "agy") ||
 			(args.Name != "" && !validMagnusAgentName(args.Name)) ||
+			(args.Model != "" && !validMagnusModelID(args.Model)) ||
 			!utf8.ValidString(args.InitialMessage) || strings.ContainsRune(args.InitialMessage, 0) ||
 			len(args.InitialMessage) > magnusIntentMaxInitial {
 			return nil, nil, false, fmt.Errorf("invalid create_agent args")
@@ -306,6 +308,20 @@ func magnusIntentSnapshotTarget(action string, raw json.RawMessage, view magnusP
 		}
 		if !known {
 			return nil, nil, false, fmt.Errorf("unknown project")
+		}
+		if args.Model != "" {
+			if options := view.Models[args.Provider]; len(options) > 0 {
+				allowedModel := false
+				for _, opt := range options {
+					if opt.ID == args.Model {
+						allowedModel = true
+						break
+					}
+				}
+				if !allowedModel {
+					return nil, nil, false, fmt.Errorf("unknown model")
+				}
+			}
 		}
 		canonical, _ := json.Marshal(args)
 		return canonical, nil, false, nil

@@ -257,6 +257,12 @@ type MagnusUnavailableReason =
   | 'stale'
   | 'schema-mismatch';
 
+interface MagnusModelOption {
+  id: string;
+  label: string;
+  default?: boolean;
+}
+
 interface MagnusSnapshot {
   schema_version: number;
   available: boolean;
@@ -270,6 +276,7 @@ interface MagnusSnapshot {
   agents: MagnusAgent[];
   reviews: MagnusReviewSummary[];
   projects: MagnusProject[];
+  models?: Record<string, MagnusModelOption[]>;
 }
 
 interface MagnusSSEFrame {

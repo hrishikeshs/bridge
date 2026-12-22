@@ -389,3 +389,73 @@ func TestMagnusIntentDispatchIsBoundToProjectionOwnerLease(t *testing.T) {
 		t.Fatalf("owner receipt = %d %s", ownerReceipt.Code, ownerReceipt.Body.String())
 	}
 }
+
+func TestMagnusCreateAgentModelAllowlistAndValidation(t *testing.T) {
+	lease, _, _ := setupMagnusIntentTest(t)
+
+	// Republish snapshot with per-provider model allowlist.
+	snapReq := map[string]any{
+		"lease":           lease,
+		"schema_version":  1,
+		"seq":             2,
+		"generated_at":    time.Now().UTC().Format(time.RFC3339Nano),
+		"dnd":             false,
+		"attention_count": 0,
+		"agents":          []any{},
+		"reviews":         []any{},
+		"projects": []map[string]any{{
+			"id": "project-1", "name": "games", "directory": "/tmp/games",
+			"agent_count": 0, "active_count": 0, "attention_count": 0,
+			"coord": map[string]any{"available": false, "updated_at": nil, "active_work_count": 0, "decision_count": 0, "discovery_count": 0},
+		}},
+		"models": map[string]any{
+			"agy": []map[string]any{
+				{"id": "gemini-4-neon-high", "label": "Gemini Neon (High)", "default": false},
+				{"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)", "default": true},
+			},
+			"codex": []map[string]any{
+				{"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "default": true},
+			},
+		},
+		"review_details": []any{},
+	}
+	snapBody, _ := json.Marshal(snapReq)
+	snapW := httptest.NewRecorder()
+	handleMagnusSnapshot(snapW, httptest.NewRequest(http.MethodPost, "/local/transport/magnus/snapshot", bytes.NewReader(snapBody)))
+	if snapW.Code != http.StatusOK {
+		t.Fatalf("snapshot with models = %d %s", snapW.Code, snapW.Body.String())
+	}
+
+	view := magnusPublicView()
+	if len(view.Models["agy"]) != 2 || view.Models["agy"][0].ID != "gemini-4-neon-high" {
+		t.Fatalf("public view models = %#v", view.Models)
+	}
+
+	// Valid allowlisted model succeeds and is preserved on dispatch.
+	okW := postMagnusIntent(t, "client-model-ok", "create_agent", map[string]any{
+		"project_id": "project-1", "provider": "agy", "model": "gemini-4-neon-high",
+	})
+	if okW.Code != http.StatusAccepted {
+		t.Fatalf("valid model create = %d %s", okW.Code, okW.Body.String())
+	}
+	pullW, intents := pullMagnusIntents(t, lease)
+	if pullW.Code != http.StatusOK || len(intents) != 1 || !strings.Contains(string(intents[0].Args), `"model":"gemini-4-neon-high"`) {
+		t.Fatalf("dispatched create args = %d %#v", pullW.Code, intents)
+	}
+
+	// Unlisted model for provider with populated allowlist is rejected 409.
+	unlistedW := postMagnusIntent(t, "client-model-unlisted", "create_agent", map[string]any{
+		"project_id": "project-1", "provider": "agy", "model": "gpt-6.3-astra",
+	})
+	if unlistedW.Code != http.StatusConflict {
+		t.Fatalf("unlisted model = %d %s, want 409", unlistedW.Code, unlistedW.Body.String())
+	}
+
+	// Flag-like model string is rejected 409 even when provider has no allowlist.
+	flagW := postMagnusIntent(t, "client-model-flag", "create_agent", map[string]any{
+		"project_id": "project-1", "provider": "claude", "model": "--bad-flag",
+	})
+	if flagW.Code != http.StatusConflict {
+		t.Fatalf("flag model = %d %s, want 409", flagW.Code, flagW.Body.String())
+	}
+}

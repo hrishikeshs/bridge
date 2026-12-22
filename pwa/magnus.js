@@ -116,6 +116,8 @@ const magnus = {
   openReviewId: null,
   /** @type {MagnusProvider} */
   createProvider: 'claude',
+  /** @type {Record<string, string>} */
+  createModelByProvider: Object.create(null),
   createSubmitting: false,
   dndSubmitting: false,
   recoveringInflight: false,
@@ -144,7 +146,27 @@ function emptySnapshot(reason) {
     agents: [],
     reviews: [],
     projects: [],
+    models: {},
   };
+}
+
+/** @param {any} raw @returns {Record<string, MagnusModelOption[]>} */
+function normalizeModels(raw) {
+  /** @type {Record<string, MagnusModelOption[]>} */
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const prov of ['claude', 'codex', 'agy']) {
+    const arr = raw[prov];
+    if (!Array.isArray(arr)) continue;
+    out[prov] = arr
+      .filter((m) => m && typeof m === 'object' && typeof m.id === 'string' && m.id)
+      .map((m) => ({
+        id: m.id,
+        label: typeof m.label === 'string' && m.label ? m.label : m.id,
+        default: !!m.default,
+      }));
+  }
+  return out;
 }
 
 /** @param {any} raw @returns {MagnusSnapshot} */
@@ -165,6 +187,7 @@ function normalizeSnapshot(raw) {
       agents: [],
       reviews: [],
       projects: [],
+      models: {},
     };
   }
   return {
@@ -180,6 +203,7 @@ function normalizeSnapshot(raw) {
     agents: Array.isArray(raw.agents) ? raw.agents : [],
     reviews: Array.isArray(raw.reviews) ? raw.reviews : [],
     projects: Array.isArray(raw.projects) ? raw.projects : [],
+    models: normalizeModels(raw.models),
   };
 }
 
@@ -227,6 +251,9 @@ function applySnapshot(raw) {
   magnus.loaded = true;
   magnus.fetchError = false;
   renderMagnus();
+  if (!$('magnus-create-sheet')?.classList.contains('hidden')) {
+    populateCreateModels(magnus.createProvider || 'claude');
+  }
   return true;
 }
 
@@ -1785,6 +1812,35 @@ function makeIntentDismissBtn() {
 }
 
 /** @param {MagnusProvider} prov */
+function populateCreateModels(prov) {
+  const sel = /** @type {HTMLSelectElement | null} */ ($('magnus-create-model'));
+  if (!sel) return;
+  const modelsMap = magnus.snapshot.models || {};
+  const list = Array.isArray(modelsMap[prov]) ? modelsMap[prov] : [];
+  const defaultOpt = list.find((m) => m.default) || null;
+  const saved = magnus.createModelByProvider[prov] || '';
+
+  sel.textContent = '';
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = defaultOpt ? `Default (${defaultOpt.label})` : 'Default (provider default)';
+  sel.appendChild(def);
+
+  for (const m of list) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.default ? `${m.label} ★` : m.label;
+    sel.appendChild(opt);
+  }
+  if (saved && list.some((m) => m.id === saved)) {
+    sel.value = saved;
+  } else {
+    sel.value = '';
+    magnus.createModelByProvider[prov] = '';
+  }
+}
+
+/** @param {MagnusProvider} prov */
 function setCreateProvider(prov) {
   magnus.createProvider = prov;
   document.querySelectorAll('#magnus-create-providers .magnus-chip').forEach((el) => {
@@ -1793,6 +1849,7 @@ function setCreateProvider(prov) {
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-checked', on ? 'true' : 'false');
   });
+  populateCreateModels(prov);
 }
 
 /** @param {string | Event} [preferredProjectId] @param {{allowedProjects?: MagnusProject[], title?: string}} [opts] */
@@ -1881,6 +1938,9 @@ async function handleCreateSubmit(e) {
 
   /** @type {Record<string, any>} */
   const args = { project_id: projectId, provider: magnus.createProvider };
+  const modelSel = /** @type {HTMLSelectElement | null} */ ($('magnus-create-model'));
+  const model = modelSel ? modelSel.value.trim() : '';
+  if (model) args.model = model;
   if (name) args.name = name;
   if (task) args.initial_message = task;
 
@@ -2127,6 +2187,10 @@ document.getElementById('magnus-create-providers')?.addEventListener('click', (e
   const btn = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('.magnus-chip'));
   if (!btn || !btn.dataset.provider) return;
   setCreateProvider(/** @type {MagnusProvider} */ (btn.dataset.provider));
+});
+document.getElementById('magnus-create-model')?.addEventListener('change', (e) => {
+  const sel = /** @type {HTMLSelectElement} */ (e.target);
+  magnus.createModelByProvider[magnus.createProvider] = sel.value || '';
 });
 
 document.getElementById('magnus-search')?.addEventListener('input', (e) => {

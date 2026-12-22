@@ -29,8 +29,9 @@ const (
 	magnusSchemaVersion  = 1
 	magnusMaxAgents      = 500
 	magnusMaxReviews     = 500
-	magnusMaxProjects    = 250
-	magnusMaxRounds      = 100
+	magnusMaxProjects          = 250
+	magnusMaxModelsPerProvider = 64
+	magnusMaxRounds            = 100
 	magnusMaxFindings    = 500
 	magnusMaxExpertise   = 32
 	magnusMaxMarkdown    = 512 * 1024
@@ -111,32 +112,40 @@ type magnusReviewDetail struct {
 	Rounds []magnusReviewRound `json:"rounds"`
 }
 
+type magnusModelOption struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Default bool   `json:"default"`
+}
+
 type magnusSnapshotRequest struct {
-	Lease          string                `json:"lease"`
-	SchemaVersion  int                   `json:"schema_version"`
-	Seq            int64                 `json:"seq"`
-	GeneratedAt    string                `json:"generated_at"`
-	DND            bool                  `json:"dnd"`
-	AttentionCount int                   `json:"attention_count"`
-	Agents         []magnusAgent         `json:"agents"`
-	Reviews        []magnusReviewSummary `json:"reviews"`
-	Projects       []magnusProject       `json:"projects"`
-	ReviewDetails  []magnusReviewDetail  `json:"review_details"`
+	Lease          string                         `json:"lease"`
+	SchemaVersion  int                            `json:"schema_version"`
+	Seq            int64                          `json:"seq"`
+	GeneratedAt    string                         `json:"generated_at"`
+	DND            bool                           `json:"dnd"`
+	AttentionCount int                            `json:"attention_count"`
+	Agents         []magnusAgent                  `json:"agents"`
+	Reviews        []magnusReviewSummary          `json:"reviews"`
+	Projects       []magnusProject                `json:"projects"`
+	Models         map[string][]magnusModelOption `json:"models,omitempty"`
+	ReviewDetails  []magnusReviewDetail           `json:"review_details"`
 }
 
 type magnusPublicResponse struct {
-	SchemaVersion  int                   `json:"schema_version"`
-	Available      bool                  `json:"available"`
-	Reason         *string               `json:"reason"`
-	SourceEpoch    *string               `json:"source_epoch"`
-	Seq            int64                 `json:"seq"`
-	GeneratedAt    *string               `json:"generated_at"`
-	LeaseAgeS      *int64                `json:"lease_age_s"`
-	DND            bool                  `json:"dnd"`
-	AttentionCount int                   `json:"attention_count"`
-	Agents         []magnusAgent         `json:"agents"`
-	Reviews        []magnusReviewSummary `json:"reviews"`
-	Projects       []magnusProject       `json:"projects"`
+	SchemaVersion  int                            `json:"schema_version"`
+	Available      bool                           `json:"available"`
+	Reason         *string                        `json:"reason"`
+	SourceEpoch    *string                        `json:"source_epoch"`
+	Seq            int64                          `json:"seq"`
+	GeneratedAt    *string                        `json:"generated_at"`
+	LeaseAgeS      *int64                         `json:"lease_age_s"`
+	DND            bool                           `json:"dnd"`
+	AttentionCount int                            `json:"attention_count"`
+	Agents         []magnusAgent                  `json:"agents"`
+	Reviews        []magnusReviewSummary          `json:"reviews"`
+	Projects       []magnusProject                `json:"projects"`
+	Models         map[string][]magnusModelOption `json:"models"`
 }
 
 type magnusProjection struct {
@@ -150,6 +159,7 @@ type magnusProjection struct {
 	Agents      []magnusAgent
 	Reviews     []magnusReviewSummary
 	Projects    []magnusProject
+	Models      map[string][]magnusModelOption
 	Details     map[string]magnusReviewDetail
 }
 
@@ -169,6 +179,7 @@ func magnusEmpty(reason string) magnusPublicResponse {
 		Agents:        []magnusAgent{},
 		Reviews:       []magnusReviewSummary{},
 		Projects:      []magnusProject{},
+		Models:        map[string][]magnusModelOption{},
 	}
 }
 
@@ -238,6 +249,7 @@ func magnusPublicView() magnusPublicResponse {
 			Agents:         magnusView.Agents,
 			Reviews:        magnusView.Reviews,
 			Projects:       magnusView.Projects,
+			Models:         magnusView.Models,
 		}
 		magnusMu.RUnlock()
 		return out
@@ -341,7 +353,7 @@ func handleMagnusSnapshot(w http.ResponseWriter, r *http.Request) {
 		ReceivedAt: time.Now(), GeneratedAt: req.GeneratedAt,
 		DND: req.DND, Attention: req.AttentionCount,
 		Agents: req.Agents, Reviews: req.Reviews, Projects: req.Projects,
-		Details: details,
+		Models: req.Models, Details: details,
 	}
 	magnusMu.Unlock()
 	remoteMu.Unlock()
@@ -479,6 +491,27 @@ func validateMagnusSnapshot(req *magnusSnapshotRequest) error {
 	if req.ReviewDetails == nil {
 		req.ReviewDetails = []magnusReviewDetail{}
 	}
+	normalizedModels := map[string][]magnusModelOption{}
+	for prov, list := range req.Models {
+		if !oneOf(prov, "claude", "codex", "agy") || len(list) > magnusMaxModelsPerProvider {
+			return fmt.Errorf("invalid models")
+		}
+		seenModel := map[string]bool{}
+		clean := make([]magnusModelOption, 0, len(list))
+		for _, opt := range list {
+			if !validMagnusModelID(opt.ID) || seenModel[opt.ID] || !boundedMagnusText(opt.Label, 128) {
+				return fmt.Errorf("invalid model option")
+			}
+			label := opt.Label
+			if label == "" {
+				label = opt.ID
+			}
+			seenModel[opt.ID] = true
+			clean = append(clean, magnusModelOption{ID: opt.ID, Label: label, Default: opt.Default})
+		}
+		normalizedModels[prov] = clean
+	}
+	req.Models = normalizedModels
 
 	agentIDs, reviewIDs, projectIDs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for i := range req.Projects {
@@ -584,6 +617,26 @@ func validMagnusID(s string) bool {
 		c := s[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 			(c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validMagnusModelID(s string) bool {
+	if len(s) < 1 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '/' || c == '-') {
 			return false
 		}
 	}
