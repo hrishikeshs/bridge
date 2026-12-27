@@ -21,7 +21,79 @@ import (
 // Locating Claude Code session files
 // ---------------------------------------------------------------------------
 
-var nonProjectChar = regexp.MustCompile(`[^A-Za-z0-9-]`)
+var (
+	nonProjectChar  = regexp.MustCompile(`[^A-Za-z0-9-]`)
+	safeSessionIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// isSafeSessionID validates a session or conversation identifier before it is
+// interpolated into filesystem paths or CLI resume arguments.
+func isSafeSessionID(id string) bool {
+	return safeSessionIDRe.MatchString(id) && !strings.Contains(id, "..")
+}
+
+// agyHomeDir returns the Antigravity CLI state directory containing `brain/`.
+func agyHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// agyBrainDir returns the directory holding Antigravity conversation folders.
+func agyBrainDir() string {
+	return filepath.Join(agyHomeDir(), "brain")
+}
+
+// agyConversationDir returns the conversation directory under `brain/`.
+func agyConversationDir(sessionID string) string {
+	if !isSafeSessionID(sessionID) {
+		return ""
+	}
+	return filepath.Join(agyBrainDir(), sessionID)
+}
+
+// agyTranscriptPath returns the compact transcript JSONL path for an
+// Antigravity conversation id, or "" if the id is invalid.
+func agyTranscriptPath(sessionID string) string {
+	dir := agyConversationDir(sessionID)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl")
+}
+
+// agySessionFileFor resolves the live transcript JSONL for a standalone
+// tmux-hosted Antigravity contact. Remote agy contacts (e.g. Magnus) relay
+// their own transcripts over /local/transport/v2/events and must NEVER be
+// tailed here, or every reply would be delivered twice.
+func agySessionFileFor(c *Contact) string {
+	if c.Transport != "" && c.Transport != defaultTransport {
+		return ""
+	}
+	base := paneSessionID(c)
+	if base == "" {
+		base = c.SessionID
+	}
+	if !isSafeSessionID(base) {
+		return ""
+	}
+	path := agyTranscriptPath(base)
+	if path == "" {
+		return ""
+	}
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	if base != c.SessionID {
+		registry.SetSession(c.ID, base)
+	}
+	return path
+}
 
 // projectDir returns the ~/.claude/projects subdirectory Claude Code uses for
 // sessions rooted at DIR (path components joined by hyphens).
@@ -72,6 +144,9 @@ func currentSessionFile(dir string) string {
 // fall back to the newest .jsonl in the directory that no *other* live contact
 // is already tailing (never adopt a sibling's conversation — H2).
 func sessionFileFor(c *Contact) string {
+	if c.Provider == "agy" {
+		return agySessionFileFor(c)
+	}
 	// Identity resolution, in authority order — each rung earned by a failure
 	// tonight: (1) the pane's launch id (`claude --resume <id>` — but it goes
 	// stale when compaction ROLLS the session id), (2) the rollover CHAIN:
@@ -308,7 +383,7 @@ func paneSessionID(c *Contact) string {
 	}
 	f := strings.Fields(string(out))
 	for i, a := range f {
-		if a == "--resume" && i+1 < len(f) {
+		if (a == "--resume" || a == "--conversation" || a == "-r") && i+1 < len(f) {
 			return f[i+1]
 		}
 	}

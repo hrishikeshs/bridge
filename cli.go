@@ -33,10 +33,12 @@ func init() {
 
 // cliCtx carries parsed flags/args to a session CLI verb.
 type cliCtx struct {
-	args  []string
-	name  string // --name (connect)
-	to    string // --to (send)
-	clear bool   // --clear (status)
+	args     []string
+	name     string // --name (connect)
+	provider string // --provider (connect: claude|agy)
+	session  string // --session (connect)
+	to       string // --to (send)
+	clear    bool   // --clear (status)
 }
 
 // nameConnectRe validates a user-supplied --name: it must start with a letter
@@ -45,12 +47,90 @@ type cliCtx struct {
 // would otherwise misresolve via its target grammar (C2).
 var nameConnectRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,30}$`)
 
+// effectiveProvider normalizes an empty tmux contact provider to "claude".
+func effectiveProvider(provider string) string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return "claude"
+	}
+	return p
+}
+
+// resolveConnectTarget determines the provider ("claude" or "agy") and session
+// id to rehome for `bridge connect`. When --provider is omitted, the calling
+// agent's own environment selects its runtime deterministically:
+// CLAUDE_CODE_SESSION_ID → claude, ANTIGRAVITY_CONVERSATION_ID → agy, falling
+// back to the newest Claude Code JSONL in cwd for legacy CC versions.
+func resolveConnectTarget(cwd, providerFlag, sessionFlag string) (string, string, error) {
+	provider := strings.ToLower(strings.TrimSpace(providerFlag))
+	if provider != "" && provider != "claude" && provider != "agy" {
+		return "", "", fmt.Errorf("unsupported --provider %q: use claude or agy", providerFlag)
+	}
+	explicitSession := strings.TrimSpace(sessionFlag)
+
+	claudeEnv := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+	agyEnv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+
+	if provider == "" {
+		switch {
+		case claudeEnv != "":
+			provider = "claude"
+		case agyEnv != "":
+			provider = "agy"
+		default:
+			provider = "claude"
+		}
+	}
+
+	if provider == "agy" {
+		sessionID := explicitSession
+		if sessionID == "" {
+			sessionID = agyEnv
+		}
+		if sessionID == "" {
+			return "", "", fmt.Errorf("no Antigravity conversation found — run this from inside an agy session, or pass --session <conversation-id>")
+		}
+		if !isSafeSessionID(sessionID) {
+			return "", "", fmt.Errorf("invalid Antigravity conversation id %q", sessionID)
+		}
+		if _, err := os.Stat(agyConversationDir(sessionID)); err != nil {
+			return "", "", fmt.Errorf("Antigravity conversation %s was not found under %s", sessionID, agyBrainDir())
+		}
+		return "agy", sessionID, nil
+	}
+
+	// Claude Code path: preserve exact existing ownership rules.
+	sessionID := explicitSession
+	if sessionID == "" {
+		sessionID = claudeEnv
+	}
+	if sessionID != "" {
+		if !isSafeSessionID(sessionID) {
+			return "", "", fmt.Errorf("invalid session id %q", sessionID)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir(cwd), sessionID+".jsonl")); err != nil {
+			short := sessionID
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			return "", "", fmt.Errorf("your session (%s) does not live under %s — cd to the directory you normally work in (your project dir) and run connect again", short, cwd)
+		}
+		return "claude", sessionID, nil
+	}
+	sessionFile := currentSessionFile(cwd)
+	if sessionFile == "" {
+		return "", "", fmt.Errorf("no Claude Code session found for %s — run this from inside a session (or pass --provider agy --session <conversation-id>)", cwd)
+	}
+	return "claude", sessionIDFromPath(sessionFile), nil
+}
+
 // runConnect rehomes the calling agent: it finds this session's conversation,
 // creates a daemon-managed tmux window, registers the contact to settle its
-// final address and immutable id, then launches `claude --resume` in that window
-// with the id baked into its environment. --name is optional; when omitted an
-// adjective-animal address is generated. All agents share one "bridge" tmux
-// session so `bridge attach` groups them as tabs.
+// final address and immutable id, then launches `claude --resume` or
+// `agy --resume` in that window with the id baked into its environment.
+// --name is optional; when omitted an adjective-animal address is generated.
+// All agents share one "bridge" tmux session so `bridge attach` groups them as
+// tabs.
 func runConnect(ctx *cliCtx) error {
 	name := ctx.name
 	if name != "" && !nameConnectRe.MatchString(name) {
@@ -63,29 +143,9 @@ func runConnect(ctx *cliCtx) error {
 	if err != nil {
 		return err
 	}
-	// The calling agent identifies ITSELF: Claude Code exports the session id
-	// into every shell it runs. This makes connect deterministic in shared
-	// project directories — several agents can live in one directory and each
-	// rehomes its own conversation, never a sibling's.
-	//
-	// When the env id is set but its file is NOT under cwd's project dir, the
-	// agent is simply standing in the wrong directory — ERROR AND SAY SO.
-	// Never fall back to newest-file here: that silently registers whichever
-	// stranger's session happens to live in cwd under the caller's name
-	// (learned live — an agent cd'd into the repo to read the docs and spent
-	// four connect attempts accidentally becoming a 4KB scratch session).
-	// The newest-file heuristic survives only for CC versions without the var.
-	sessionID := os.Getenv("CLAUDE_CODE_SESSION_ID")
-	if sessionID != "" {
-		if _, err := os.Stat(filepath.Join(projectDir(cwd), sessionID+".jsonl")); err != nil {
-			return fmt.Errorf("your session (%s) does not live under %s — cd to the directory you normally work in (your project dir) and run connect again", sessionID[:8], cwd)
-		}
-	} else {
-		sessionFile := currentSessionFile(cwd)
-		if sessionFile == "" {
-			return fmt.Errorf("no Claude Code session found for %s — run this from inside a session", cwd)
-		}
-		sessionID = sessionIDFromPath(sessionFile)
+	provider, sessionID, err := resolveConnectTarget(cwd, ctx.provider, ctx.session)
+	if err != nil {
+		return err
 	}
 
 	// One roster read drives both auto-naming and reconnect reuse.
@@ -100,13 +160,16 @@ func runConnect(ctx *cliCtx) error {
 		name = generateName(taken)
 	}
 
-	// Reconnect reuse: reuse a window only if THIS identity (name+directory)
-	// already owns a live one, keyed by its stored window id — never by matching a
-	// name, which could belong to a different live agent and hijack its pane (#2).
+	// Reconnect reuse: reuse a window only if THIS identity (name+directory+
+	// provider+session) already owns a live one, keyed by its stored window id —
+	// never by matching a name, which could belong to a different live agent and
+	// hijack its pane (#2).
 	reuse := ""
 	for _, c := range contacts {
 		if c.Status == "live" && c.Name == name && c.Directory == cwd &&
-			strings.HasPrefix(c.TmuxTarget, "@") {
+			strings.HasPrefix(c.TmuxTarget, "@") &&
+			effectiveProvider(c.Provider) == provider &&
+			(c.SessionID == "" || c.SessionID == sessionID) {
 			reuse = c.TmuxTarget
 			break
 		}
@@ -130,6 +193,7 @@ func runConnect(ctx *cliCtx) error {
 	if err := daemonRequest("POST", "/local/connect", map[string]string{
 		"name": name, "directory": cwd,
 		"session_id": sessionID, "tmux_target": target,
+		"provider": provider,
 	}, &reg); err != nil {
 		return err
 	}
@@ -143,19 +207,28 @@ func runConnect(ctx *cliCtx) error {
 		name = reg.Name
 	}
 
-	// Launch claude with the immutable contact id in its environment: `bridge
-	// send` self-identifies by this id, so a suffixed display name can never make
-	// it post as — or be resolved to — another agent (#6). The id is known only
-	// after registration, so the window was created empty and claude is started
-	// now. A reused window already has claude running with this same id baked in.
+	// Launch the agent CLI with the immutable contact id in its environment:
+	// `bridge send` self-identifies by this id, so a suffixed display name can
+	// never make it post as — or be resolved to — another agent (#6). The id is
+	// known only after registration, so the window was created empty and the
+	// agent is started now. A reused window already has it running with this
+	// same id baked in.
 	if created {
-		if err := launchClaude(target, cwd, sessionID, reg.ID); err != nil {
-			return err
+		var launchErr error
+		if provider == "agy" {
+			launchErr = launchAgy(target, cwd, sessionID, reg.ID)
+		} else {
+			launchErr = launchClaude(target, cwd, sessionID, reg.ID)
+		}
+		if launchErr != nil {
+			return launchErr
 		}
 	}
 
-	if err := installHook(); err != nil {
-		fmt.Printf("(note: could not install the permission hook: %v)\n", err)
+	if provider == "claude" {
+		if err := installHook(); err != nil {
+			fmt.Printf("(note: could not install the permission hook: %v)\n", err)
+		}
 	}
 	fmt.Printf(`I've moved into a managed tmux session — same memory, now running
 headless. I'm not gone; I just don't live in a terminal window anymore.
@@ -175,13 +248,14 @@ This window is now a retired copy — quit it whenever; I'm no longer in it.
 
 // ensureWindow returns the tmux window id ("@N") to host the agent and whether it
 // created a fresh one. On reconnect — reuse is this contact's own still-live
-// window id — it returns that window with created=false (claude is already
+// window id — it returns that window with created=false (the agent is already
 // running there). Otherwise it creates a fresh window running only a shell and
-// returns created=true; claude is launched later by launchClaude, once
-// registration has minted the immutable id to bake into its environment (#6). A
-// new connect never adopts an existing window by name: that window could be a
-// different live agent's, and typing into it would misroute exactly like C2 (#2).
-// All agents share one "bridge" session so `bridge attach` groups them as tabs.
+// returns created=true; the CLI is launched later by launchClaude/launchAgy,
+// once registration has minted the immutable id to bake into its environment
+// (#6). A new connect never adopts an existing window by name: that window
+// could be a different live agent's, and typing into it would misroute exactly
+// like C2 (#2). All agents share one "bridge" session so `bridge attach` groups
+// them as tabs.
 func ensureWindow(name, cwd, reuse string) (string, bool, error) {
 	if reuse != "" && tmuxAlive(reuse) {
 		return reuse, false, nil
@@ -189,7 +263,9 @@ func ensureWindow(name, cwd, reuse string) (string, bool, error) {
 	var out string
 	var err error
 	if _, e := tmux("has-session", "-t", "bridge"); e != nil {
-		out, err = tmux("new-session", "-d", "-s", "bridge", "-n", name, "-c", cwd,
+		// Strip per-session agent env vars when bootstrapping the tmux server so
+		// future windows never inherit the calling agent's session/LS variables.
+		out, err = tmuxCleanEnv("new-session", "-d", "-s", "bridge", "-n", name, "-c", cwd,
 			"-P", "-F", "#{window_id}")
 	} else {
 		out, err = tmux("new-window", "-t", "bridge", "-n", name, "-c", cwd,
@@ -214,6 +290,53 @@ func launchClaude(target, cwd, sessionID, contactID string) error {
 	return nil
 }
 
+// resolveAgyBinary returns the agy executable path, checking PATH first and
+// falling back to ~/.local/bin/agy so tmux servers with a minimal PATH still
+// locate the CLI reliably.
+func resolveAgyBinary() string {
+	if p, err := exec.LookPath("agy"); err == nil && p != "" {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".local", "bin", "agy")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return "agy"
+}
+
+// agyLaunchArgs builds the tmux respawn-pane argument list for launching a
+// standalone Antigravity CLI session. Using `/usr/bin/env -u ...` unsets any
+// stale per-session ANTIGRAVITY_* variables from an existing tmux server before
+// exec'ing `agy --resume <sessionID>` directly (so pane_pid remains agy itself
+// and paneSessionID reads `--resume <sessionID>` off ps).
+func agyLaunchArgs(target, cwd, sessionID, contactID, agyBin string) []string {
+	args := []string{
+		"respawn-pane", "-k", "-t", target, "-c", cwd,
+		"-e", "BRIDGE_CONTACT=" + contactID,
+		"--", "/usr/bin/env",
+	}
+	for _, k := range scrubbedTmuxEnvVars {
+		if k == "BRIDGE_CONTACT" {
+			continue
+		}
+		args = append(args, "-u", k)
+	}
+	args = append(args, agyBin, "--resume", sessionID)
+	return args
+}
+
+// launchAgy starts `agy --resume` in the managed tmux window with BRIDGE_CONTACT
+// baked into its environment and per-session parent ANTIGRAVITY_* vars scrubbed.
+func launchAgy(target, cwd, sessionID, contactID string) error {
+	args := agyLaunchArgs(target, cwd, sessionID, contactID, resolveAgyBinary())
+	if _, err := tmux(args...); err != nil {
+		return fmt.Errorf("failed to start agy in the managed window: %w", err)
+	}
+	return nil
+}
+
 // uniqueName returns name with the smallest numeric suffix absent from taken
 // (name, name-2, name-3, ...). It mirrors the daemon's own suffixing so a fresh
 // window is usually born with its final address; the daemon still has the last
@@ -231,6 +354,8 @@ func uniqueName(name string, taken map[string]bool) string {
 type liveContact struct {
 	Name       string `json:"name"`
 	Directory  string `json:"directory"`
+	SessionID  string `json:"session_id"`
+	Provider   string `json:"provider"`
 	TmuxTarget string `json:"tmux_target"`
 	Status     string `json:"status"`
 }

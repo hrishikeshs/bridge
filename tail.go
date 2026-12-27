@@ -82,6 +82,11 @@ func saveTails() {
 // session JSONL each pass (the path changes on --resume) and, on a switch,
 // starts at end-of-file so replayed history is not re-sent to the phone.
 func pollReplies(c *Contact) {
+	// Remote agy contacts (e.g. magnus-bridge) stream completions via the remote
+	// transport API; only tmux-hosted agy contacts are tailed by the daemon.
+	if c.Provider == "agy" && c.Transport != "" && c.Transport != defaultTransport {
+		return
+	}
 	path := sessionFileFor(c)
 	if path == "" {
 		return
@@ -110,7 +115,7 @@ func pollReplies(c *Contact) {
 		}
 		st.seen[path] = st.offset
 		tails[c.ID] = st
-		if base := sessionIDFromPath(path); base != "" && base != c.SessionID {
+		if base := sessionIDFromSessionFile(c.Provider, path); base != "" && base != c.SessionID {
 			registry.SetSession(c.ID, base)
 		}
 		if !resumed {
@@ -127,7 +132,7 @@ func pollReplies(c *Contact) {
 		} else {
 			st.offset = fileSize(path)
 			st.seen[path] = st.offset
-			if base := sessionIDFromPath(path); base != "" && base != c.SessionID {
+			if base := sessionIDFromSessionFile(c.Provider, path); base != "" && base != c.SessionID {
 				registry.SetSession(c.ID, base)
 			}
 			return // genuinely new file: skip its backlog once
@@ -155,6 +160,8 @@ func pollReplies(c *Contact) {
 	var ctxTokens int
 	var ctxModel string
 	var haveUsage bool
+	agyActivitySeen := false
+	agyStillWorking := false
 	sc := bufio.NewScanner(io.LimitReader(f, region))
 	sc.Buffer(make([]byte, 0, 1024*1024), maxJSONLLine)
 	for sc.Scan() {
@@ -166,6 +173,20 @@ func pollReplies(c *Contact) {
 			break
 		}
 		consumed = end + 1 // token + its stripped newline
+		if c.Provider == "agy" {
+			t, actKnown, working, tk, md, ok := agyTranscriptLine(line)
+			if t != "" {
+				texts = append(texts, t)
+			}
+			if actKnown {
+				agyActivitySeen = true
+				agyStillWorking = working
+			}
+			if ok {
+				ctxTokens, ctxModel, haveUsage = tk, md, true
+			}
+			continue
+		}
 		if t := assistantText(line); t != "" {
 			texts = append(texts, t)
 		}
@@ -189,8 +210,13 @@ func pollReplies(c *Contact) {
 		tailsDirty = true // persist the advance so a restart resumes here (4b)
 	}
 	if len(texts) > 0 {
-		EmitTypingStop(c.ID, c.Name)
-		registry.SetHealth(c.ID, "ok")
+		if c.Provider == "agy" && agyActivitySeen && agyStillWorking {
+			registry.SetHealth(c.ID, "working")
+			EmitTyping(c.ID, c.Name)
+		} else {
+			EmitTypingStop(c.ID, c.Name)
+			registry.SetHealth(c.ID, "ok")
+		}
 		for _, t := range texts {
 			Emit("reply", c.ID, c.Name, t)
 			dispatchPluginEvent("reply.out", c, map[string]any{"text": t})
@@ -315,8 +341,71 @@ func skipOversizedLine(path string, offset int64) int64 {
 	}
 }
 
+// agyTranscriptLine parses one JSONL record from an Antigravity CLI
+// `transcript.jsonl` file. Visible replies come from DONE PLANNER_RESPONSE
+// records with non-empty content; USER_INPUT, GENERIC tool results, RUNNING
+// PLANNER_RESPONSE, and tool-calling PLANNER_RESPONSE records keep the turn
+// active (working). Context usage is read passively from input_tokens +
+// cache_read_tokens alongside model.
+func agyTranscriptLine(line []byte) (text string, activityKnown bool, stillWorking bool, tokens int, model string, haveUsage bool) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return "", false, false, 0, "", false
+	}
+	var entry struct {
+		Type            string            `json:"type"`
+		Status          string            `json:"status"`
+		Content         string            `json:"content"`
+		ToolCalls       []json.RawMessage `json:"tool_calls"`
+		Model           string            `json:"model"`
+		InputTokens     int               `json:"input_tokens"`
+		CacheReadTokens int               `json:"cache_read_tokens"`
+	}
+	if json.Unmarshal(line, &entry) != nil {
+		return "", false, false, 0, "", false
+	}
+	switch entry.Type {
+	case "USER_INPUT", "GENERIC":
+		return "", true, true, 0, "", false
+	case "PLANNER_RESPONSE":
+		done := entry.Status == "" || entry.Status == "DONE"
+		trimmed := strings.TrimSpace(entry.Content)
+		if done && trimmed != "" {
+			text = trimmed
+		}
+		final := done && len(entry.ToolCalls) == 0 && trimmed != ""
+		total := entry.InputTokens + entry.CacheReadTokens
+		if total > 0 {
+			tokens, model, haveUsage = total, entry.Model, true
+		}
+		return text, true, !final, tokens, model, haveUsage
+	default:
+		return "", false, false, 0, "", false
+	}
+}
+
 func sessionIDFromPath(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+}
+
+// sessionIDFromSessionFile extracts the conversation/session id from a resolved
+// session transcript path. Antigravity stores transcripts at
+// `.../brain/<id>/.system_generated/logs/transcript.jsonl`, so stripping
+// `.jsonl` from the basename would yield "transcript" instead of `<id>`.
+func sessionIDFromSessionFile(provider, path string) string {
+	if provider == "agy" || filepath.Base(path) == "transcript.jsonl" {
+		logsDir := filepath.Dir(path)
+		sysDir := filepath.Dir(logsDir)
+		convDir := filepath.Dir(sysDir)
+		if filepath.Base(logsDir) == "logs" && filepath.Base(sysDir) == ".system_generated" {
+			id := filepath.Base(convDir)
+			if isSafeSessionID(id) {
+				return id
+			}
+		}
+		return ""
+	}
+	return sessionIDFromPath(path)
 }
 
 func fileSize(path string) int64 {

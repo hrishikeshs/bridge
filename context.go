@@ -10,6 +10,8 @@ package main
 // window, so an unrecognized model OVER-reports pressure rather than
 // under-reporting by assuming a huge window it may not actually have.
 
+import "strings"
+
 // contextWindows maps a Claude Code model id (message.model in the session
 // JSONL, e.g. "claude-opus-4-8") to its context-window size in tokens. Model
 // ids are plain, undated lowercase strings in practice (verified against live
@@ -36,6 +38,9 @@ const defaultContextWindow = 200_000
 func contextWindowFor(model string) int {
 	if w, ok := contextWindows[model]; ok {
 		return w
+	}
+	if strings.HasPrefix(model, "gemini-") {
+		return 1_000_000
 	}
 	return defaultContextWindow
 }

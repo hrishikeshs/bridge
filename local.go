@@ -121,12 +121,18 @@ func handleLocalConnect(w http.ResponseWriter, r *http.Request) {
 		Directory  string `json:"directory"`
 		SessionID  string `json:"session_id"`
 		TmuxTarget string `json:"tmux_target"`
+		Provider   string `json:"provider"`
 	}
 	if json.Unmarshal(data, &req) != nil || req.Name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad-request"})
 		return
 	}
-	c := registry.Connect(req.Name, req.Directory, req.SessionID, req.TmuxTarget)
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider != "" && provider != "claude" && provider != "agy" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-provider"})
+		return
+	}
+	c := registry.ConnectWithProvider(req.Name, req.Directory, req.SessionID, req.TmuxTarget, provider)
 	audit("connect", c.Name+" "+c.Directory, "local")
 	Emit("connected", c.ID, c.Name, "")
 	prependWakeDigest(c) // lead the backlog with a since-you-woke line if this was a real wake

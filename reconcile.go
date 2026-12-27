@@ -147,6 +147,19 @@ var promptStrikes = map[string]int{}
 // dialog still painting.
 func verifyPrompt(c *Contact) {
 	if !c.PromptOpen {
+		// Standalone tmux-hosted Antigravity agents have no Claude Notification
+		// hook, so poll their visible pane on each reconcile tick to raise
+		// permission and folder-trust cards (and run smart auto-approve).
+		if c.Provider == "agy" && (c.Transport == "" || c.Transport == defaultTransport) {
+			snap := transportFor(c).Capture(c)
+			if looksLikePrompt(snap) {
+				raiseOrRefreshPrompt(c, snap)
+			} else if hasApprovedPromptSuppression(c.ID) {
+				clearApprovedPromptSuppression(c.ID)
+			}
+			delete(promptStrikes, c.ID)
+			return
+		}
 		// A terminal approval deliberately closes the card before the old dialog
 		// necessarily disappears from the captured tail. Keep sampling only while
 		// that short-lived tombstone exists, so one clean frame releases it and a

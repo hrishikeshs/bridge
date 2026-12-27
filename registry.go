@@ -189,6 +189,14 @@ func (r *Registry) save() {
 // pair revives the existing identity (keeping its thread and outbox); anything
 // new mints a fresh uuid. Returns a copy of the live contact.
 func (r *Registry) Connect(name, directory, sessionID, tmuxTarget string) *Contact {
+	return r.ConnectWithProvider(name, directory, sessionID, tmuxTarget, "")
+}
+
+// ConnectWithProvider registers or revives a tmux-hosted contact with an
+// optional CLI provider label ("claude", "agy"). An empty provider preserves
+// any existing contact's provider on revive so daemon restarts keep standalone
+// agy rows on the agy tail/prompt path.
+func (r *Registry) ConnectWithProvider(name, directory, sessionID, tmuxTarget, provider string) *Contact {
 	r.mu.Lock()
 	var c *Contact
 	for _, existing := range r.contacts {
@@ -254,6 +262,9 @@ func (r *Registry) Connect(name, directory, sessionID, tmuxTarget string) *Conta
 	}
 	c.SessionID = sessionID
 	c.TmuxTarget = tmuxTarget
+	if provider != "" {
+		c.Provider = provider
+	}
 	c.Status = "live"
 	c.Health = "ok"
 	c.PromptOpen = false

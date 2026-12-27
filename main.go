@@ -86,15 +86,20 @@ func serveCmd() *cobra.Command {
 	return cmd
 }
 
-// connectCmd is implemented in cli.go; here it is a stub carrying the flag.
+// connectCmd is implemented in cli.go; here it is a stub carrying the flags.
 func connectCmd() *cobra.Command {
 	var name string
+	var provider string
+	var session string
 	cmd := &cobra.Command{
 		Use:   "connect",
-		Short: "Rehome the calling agent into the daemon and register it",
+		Short: "Rehome the calling agent (Claude Code or Antigravity) into the daemon",
 		Long: `Rehome the calling agent into the daemon and register it.
 
-Written for the agent about to run it — because that's who runs it:
+Supports both Claude Code and Antigravity (agy). Provider and session id are
+auto-detected from the calling agent's environment (CLAUDE_CODE_SESSION_ID or
+ANTIGRAVITY_CONVERSATION_ID), or can be specified explicitly with --provider
+and --session.
 
 WHAT HAPPENS TO YOU. Nothing is lost. connect finds THIS conversation (your
 own session id, from the environment) and resumes it inside a tmux window
@@ -115,10 +120,17 @@ that they can close this old terminal. That's the whole ceremony.
 Your name may get a numeric suffix if another live agent already answers
 to it — the daemon tells you the final address.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return sessionCmdImpls["connect"](&cliCtx{args: args, name: name})
+			return sessionCmdImpls["connect"](&cliCtx{
+				args:     args,
+				name:     name,
+				provider: provider,
+				session:  session,
+			})
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "", "the address this agent answers to")
+	cmd.Flags().StringVar(&provider, "provider", "", "agent provider runtime (claude or agy; auto-detected when omitted)")
+	cmd.Flags().StringVar(&session, "session", "", "existing session/conversation id to resume (auto-detected when omitted)")
 	return cmd
 }
 

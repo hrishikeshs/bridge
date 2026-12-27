@@ -7,9 +7,50 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+// agySubmitSettle matches magnus-bridge's submit settle for Antigravity's TUI
+// paste detector: keeping literal text and Enter separated prevents Enter from
+// being folded into the composer as a newline.
+var agySubmitSettle = 100 * time.Millisecond
+
+// scrubbedTmuxEnvVars are per-session agent variables that must not leak into
+// a freshly bootstrapped tmux server or into a newly launched agy process.
+// Home/data-root vars (ANTIGRAVITY_HOME, ANTIGRAVITY_APP_DATA_DIR) are kept.
+var scrubbedTmuxEnvVars = []string{
+	"ANTIGRAVITY_AGENT",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	"ANTIGRAVITY_TRAJECTORY_ID",
+	"ANTIGRAVITY_CSRF_TOKEN",
+	"ANTIGRAVITY_LS_ADDRESS",
+	"ANTIGRAVITY_LS_VERSION",
+	"ANTIGRAVITY_AGENTAPI_EXE",
+	"ANTIGRAVITY_PROJECT_ID",
+	"ANTIGRAVITY_SOURCE_METADATA",
+	"CLAUDE_CODE_SESSION_ID",
+	"BRIDGE_CONTACT",
+}
+
+func scrubbedEnv(environ []string) []string {
+	drop := make(map[string]bool, len(scrubbedTmuxEnvVars))
+	for _, k := range scrubbedTmuxEnvVars {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && drop[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
 
 // tmuxTransport is the original mechanism: agents living in daemon-managed
 // tmux windows. It satisfies Transport (transport.go) by wrapping the free
@@ -28,6 +69,16 @@ func (tmuxTransport) SendKey(c *Contact, key string) error  { return tmuxSendKey
 func tmux(args ...string) (string, error) {
 	var out bytes.Buffer
 	cmd := exec.Command("tmux", args...)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	return out.String(), err
+}
+
+func tmuxCleanEnv(args ...string) (string, error) {
+	var out bytes.Buffer
+	cmd := exec.Command("tmux", args...)
+	cmd.Env = scrubbedEnv(os.Environ())
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
@@ -104,6 +155,9 @@ func tmuxDeliver(c *Contact, text string) error {
 	if _, err := tmux("send-keys", "-t", c.TmuxTarget, "-l", "--", text); err != nil {
 		return err
 	}
+	if c.Provider == "agy" && agySubmitSettle > 0 {
+		time.Sleep(agySubmitSettle)
+	}
 	_, err := tmux("send-keys", "-t", c.TmuxTarget, "Enter")
 	return err
 }
@@ -131,6 +185,9 @@ func tmuxSendKey(c *Contact, key string) error {
 	}
 	if _, err := tmux("send-keys", "-t", c.TmuxTarget, "-l", "--", key); err != nil {
 		return err
+	}
+	if c.Provider == "agy" && agySubmitSettle > 0 {
+		time.Sleep(agySubmitSettle)
 	}
 	_, err := tmux("send-keys", "-t", c.TmuxTarget, "Enter")
 	return err
