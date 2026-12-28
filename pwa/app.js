@@ -1167,7 +1167,7 @@ export function updateThreadHeader() {   // exported: context-gauge.js doCompact
   $('term-btn').classList.toggle('hidden', offline);
   $('channel-new-btn')?.classList.add('hidden');
   $('channel-edit-btn')?.classList.add('hidden');
-  $('thread-magnus-btn')?.classList.toggle('hidden', !magnusAgentForContact(state.selected));
+  $('thread-magnus-btn')?.classList.toggle('hidden', !c);
   renderContextGauge(c);   // ── context gauge ── ≥70% only; enabled iff idle
   updateChannelTargetBar();
 }

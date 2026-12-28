@@ -1201,3 +1201,116 @@ test('Model picker: populates per-provider models, omits model on Default, and s
     h.teardown();
   }
 });
+
+test('Agent detail sheet: Magnus agent offers Compact context above Archive at any % and disables while busy', async () => {
+  const snap = sampleSnapshot({
+    agents: [
+      { id: 'mag-neon', bridge_contact_id: 'c-neon', name: 'Neon', directory: '/Users/hrishikeshs/workspace', project_id: 'proj-ws', provider: 'agy', model: null, kind: 'interactive', status: 'running', health: 'ok', expertise: [], attention_count: 0, busy: false, created_at: '2024-07-01T00:00:00Z', purged_at: null },
+      { id: 'mag-busy', bridge_contact_id: 'c-busy', name: 'BusyBee', directory: '/Users/hrishikeshs/workspace', project_id: 'proj-ws', provider: 'claude', model: null, kind: 'interactive', status: 'running', health: 'working', expertise: [], attention_count: 0, busy: true, created_at: '2024-07-01T00:00:00Z', purged_at: null },
+    ],
+  });
+  const h = await loadApp({
+    status: {
+      contacts: [
+        { id: 'c-neon', name: 'Neon', directory: '/Users/hrishikeshs/workspace', status: 'live', health: 'ok', provider: 'agy', transport: 'remote', transport_flavor: 'emacs', attention: false },
+        { id: 'c-busy', name: 'BusyBee', directory: '/Users/hrishikeshs/workspace', status: 'live', health: 'working', provider: 'claude', transport: 'remote', transport_flavor: 'emacs', attention: false },
+      ],
+      rooms: [{ id: 'room:crew', name: '#crew' }],
+      my_status: '',
+      version: 'test',
+      started: 1700000000,
+      now: 1700000100,
+    },
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: snap }),
+      '/api/compact': () => ({ status: 200, body: { ok: true } }),
+    },
+  });
+  try {
+    await h.flush();
+    await h.openContact('Neon');
+    // No >=70% header gauge, yet Agent Detail sheet still offers Compact context.
+    assert.equal(h.$('ctx-gauge'), null);
+    await h.click('thread-magnus-btn');
+    assert.equal(h.$('magnus-agent-sheet').classList.contains('hidden'), false);
+
+    const actionBtns = h.qsa('#magnus-agent-body .magnus-agent-actions button');
+    assert.equal(actionBtns[0].dataset.action, 'compact_context');
+    assert.equal(actionBtns[0].textContent, 'Compact context');
+    assert.equal(actionBtns[0].disabled, false);
+    assert.equal(actionBtns[actionBtns.length - 1].dataset.action, 'archive_agent');
+
+    // Tapping Compact closes detail sheet, opens confirm sheet, and POSTs /api/compact {agent}.
+    await h.click(actionBtns[0]);
+    assert.equal(h.$('magnus-agent-sheet').classList.contains('hidden'), true);
+    assert.equal(h.$('ctx-confirm').classList.contains('hidden'), false);
+    assert.match(h.$('ctx-confirm-msg').textContent, /Compact Neon/);
+
+    await h.click('ctx-confirm-ok');
+    await h.flush();
+    const call = h.lastCallTo('/api/compact');
+    assert.ok(call, '/api/compact was called');
+    assert.deepEqual(call.body, { agent: 'c-neon' });
+    assert.match(h.$('ctx-toast').textContent, /Compacting Neon/);
+
+    // Reopening while in-flight shows disabled "Compacting…".
+    await h.click('thread-magnus-btn');
+    const inFlightBtn = h.qs('#magnus-agent-body [data-action="compact_context"]');
+    assert.equal(inFlightBtn.disabled, true);
+    assert.equal(inFlightBtn.textContent, 'Compacting…');
+    await h.click('magnus-agent-close');
+
+    // Busy agent disables Compact button cleanly.
+    await h.click('back-btn');
+    await h.openContact('BusyBee');
+    await h.click('thread-magnus-btn');
+    const busyBtn = h.qs('#magnus-agent-body [data-action="compact_context"]');
+    assert.equal(busyBtn.disabled, true);
+    assert.match(busyBtn.textContent, /busy/i);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Agent detail sheet: standalone tmux agy contact opens detail card and compacts cleanly', async () => {
+  const h = await loadApp({
+    status: {
+      contacts: [
+        { id: 'c-aria', name: 'aria', directory: '/Users/hrishikeshs/workspace/games', status: 'live', health: 'ok', provider: 'agy', context_pct: 42, attention: false },
+      ],
+      rooms: [{ id: 'room:crew', name: '#crew' }],
+      my_status: '',
+      version: 'test',
+      started: 1700000000,
+      now: 1700000100,
+    },
+    handlers: {
+      '/api/magnus': () => ({ status: 200, body: { schema_version: 1, available: false, reason: 'offline', agents: [], reviews: [], projects: [] } }),
+      '/api/compact': () => ({ status: 200, body: { ok: true } }),
+    },
+  });
+  try {
+    await h.flush();
+    await h.openContact('aria');
+    assert.equal(h.$('thread-magnus-btn').classList.contains('hidden'), false, 'detail button visible for standalone contact');
+    await h.click('thread-magnus-btn');
+
+    assert.equal(h.$('magnus-agent-sheet').classList.contains('hidden'), false);
+    assert.equal(h.$('magnus-agent-title').textContent, 'aria');
+    const bodyText = h.$('magnus-agent-body').textContent;
+    assert.match(bodyText, /agy/);
+    assert.match(bodyText, /tmux/);
+    assert.match(bodyText, /42%/);
+    assert.equal(h.qs('#magnus-agent-body [data-action="archive_agent"]'), null, 'no Magnus-only Archive button');
+
+    const compactBtn = h.qs('#magnus-agent-body [data-action="compact_context"]');
+    assert.ok(compactBtn && !compactBtn.disabled);
+    await h.click(compactBtn);
+    await h.click('ctx-confirm-ok');
+    await h.flush();
+    const call = h.lastCallTo('/api/compact');
+    assert.deepEqual(call.body, { agent: 'c-aria' });
+  } finally {
+    h.teardown();
+  }
+});

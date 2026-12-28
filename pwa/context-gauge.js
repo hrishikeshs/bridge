@@ -45,6 +45,24 @@ function contextPct(contact) {
   return Math.max(0, Math.min(100, Math.round(v)));
 }
 
+/** @param {string | null | undefined} contactId @returns {boolean} */
+export function isCompacting(contactId) {
+  if (!contactId) return false;
+  const until = compactState.get(contactId) || 0;
+  if (!until) return false;
+  if (until <= Date.now()) {
+    compactState.delete(contactId);
+    return false;
+  }
+  return true;
+}
+
+/** @param {Contact | null | undefined} contact @returns {boolean} */
+export function canCompactContact(contact) {
+  if (!contact || isRoomId(contact.id)) return false;
+  return contact.status !== 'offline' && contact.health === 'ok' && !isCompacting(contact.id);
+}
+
 // Render (or remove) the header gauge for the selected contact. Called from
 // updateThreadHeader, so it re-runs on thread-open, every SSE frame, and every
 // status poll — the % moves and the enabled-state flips with health, live.
@@ -149,7 +167,7 @@ function ensureCompactUI() {
 }
 
 /** @param {Contact} contact */
-function openCompactConfirm(contact) {
+export function openCompactConfirm(contact) {
   ensureCompactUI();
   compactTarget = contact.id;
   const name = contact.name || threadName(contact.id) || 'this agent';
@@ -175,7 +193,10 @@ async function doCompact(id) {
   if (state.view === 'thread') updateThreadHeader();
   const res = await api('/api/compact', { agent: id });
   const name = threadName(id) || 'the agent';
-  if (res && res.ok) return;                    // 200 {ok:true}: poll clears the bar
+  if (res && res.ok) {
+    showCompactToast('Compacting ' + name + '…');
+    return;
+  }
   compactState.delete(id);                      // undo the optimistic state
   if (state.view === 'thread') updateThreadHeader();
   if (res && res.status === 409) {

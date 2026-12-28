@@ -14,6 +14,7 @@ import {
   updateThreadHeader, flashToast,
 } from './app.js';
 import { structuredMarkdown } from './textformat.js';
+import { canCompactContact, isCompacting, openCompactConfirm } from './context-gauge.js';
 
 const SCHEMA_VERSION = 1;
 const MAX_AGENT_NAME_CHARS = 64;
@@ -374,7 +375,12 @@ export function magnusAgentForContact(contactId) {
 /** @param {string | null | undefined} contactId */
 export function openMagnusAgentForContact(contactId) {
   const agent = magnusAgentForContact(contactId);
-  if (agent) openAgentSheet(agent);
+  if (agent) {
+    openAgentSheet(agent);
+    return;
+  }
+  const contact = contactId ? state.contacts.find((c) => c.id === contactId) || null : null;
+  if (contact) openStandaloneContactSheet(contact);
 }
 
 function updateDrawerBadge() {
@@ -1242,11 +1248,87 @@ function renderProjectSection(root, projects) {
 /* ---------- Agent Detail Sheet ---------- */
 
 /** @param {MagnusAgent} agent */
+/** @param {Contact} contact @param {HTMLElement} sheet @returns {HTMLButtonElement} */
+function buildCompactButton(contact, sheet) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'magnus-secondary-btn';
+  btn.dataset.action = 'compact_context';
+  if (isCompacting(contact.id)) {
+    btn.textContent = 'Compacting…';
+    btn.disabled = true;
+  } else if (canCompactContact(contact)) {
+    btn.textContent = 'Compact context';
+    btn.addEventListener('click', () => {
+      closeModal(sheet);
+      openCompactConfirm(contact);
+    });
+  } else {
+    btn.textContent = contact.status === 'offline'
+      ? 'Compact context (offline)'
+      : 'Compact context (busy)';
+    btn.disabled = true;
+  }
+  return btn;
+}
+
+/** @param {Contact} contact */
+function openStandaloneContactSheet(contact) {
+  const sheet = $('magnus-agent-sheet');
+  const title = $('magnus-agent-title');
+  const body = $('magnus-agent-body');
+  if (!sheet || !title || !body) return;
+
+  title.textContent = contact.name || 'agent';
+  body.textContent = '';
+
+  const rows = [
+    ['Status', contact.status === 'offline' ? 'offline' : 'live'],
+    ['Provider', contact.provider || 'claude'],
+    ['Host', contact.transport_flavor || contact.transport || 'tmux'],
+  ];
+  if (contact.directory) rows.push(['Directory', shortDir(contact.directory)]);
+  rows.push(['Health', contact.health || '—']);
+  if (typeof contact.context_pct === 'number' && isFinite(contact.context_pct)) {
+    rows.push(['Context', `${Math.max(0, Math.min(100, Math.round(contact.context_pct)))}%`]);
+  }
+
+  const dl = document.createElement('dl');
+  dl.className = 'magnus-kv';
+  for (const [k, v] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+  body.appendChild(dl);
+
+  if (contact.status !== 'offline') {
+    const actions = document.createElement('div');
+    actions.className = 'magnus-agent-actions';
+    actions.appendChild(buildCompactButton(contact, sheet));
+    body.appendChild(actions);
+  } else {
+    const note = document.createElement('p');
+    note.className = 'magnus-detail-note';
+    note.textContent = 'Offline — reconnect this agent to compact context.';
+    body.appendChild(note);
+  }
+
+  openModal(sheet, $('magnus-agent-close'));
+}
+
 function openAgentSheet(agent) {
   const sheet = $('magnus-agent-sheet');
   const title = $('magnus-agent-title');
   const body = $('magnus-agent-body');
   if (!sheet || !title || !body) return;
+
+  const contact = agent.bridge_contact_id
+    ? state.contacts.find((c) => c.id === agent.bridge_contact_id) || null
+    : null;
 
   title.textContent = agent.name;
   body.textContent = '';
@@ -1262,6 +1344,9 @@ function openAgentSheet(agent) {
     ['Attention', agent.attention_count > 0 ? String(agent.attention_count) : 'none'],
     ['Created', relativeAge(agent.created_at) || '—'],
   ];
+  if (contact && typeof contact.context_pct === 'number' && isFinite(contact.context_pct)) {
+    rows.push(['Context', `${Math.max(0, Math.min(100, Math.round(contact.context_pct)))}%`]);
+  }
   if (agent.purged_at) rows.push(['Archived', relativeAge(agent.purged_at)]);
 
   const dl = document.createElement('dl');
@@ -1314,11 +1399,15 @@ function openAgentSheet(agent) {
     body.appendChild(note);
   }
 
+  const actions = document.createElement('div');
+  actions.className = 'magnus-agent-actions';
+
+  if (agent.status !== 'purged' && contact && contact.status !== 'offline') {
+    actions.appendChild(buildCompactButton(contact, sheet));
+  }
+
   // Phase 2 safe allowlisted lifecycle actions.
   if (magnus.snapshot.available) {
-    const actions = document.createElement('div');
-    actions.className = 'magnus-agent-actions';
-
     if (agent.status === 'purged') {
       if (agent.kind === 'headless') {
         const note = document.createElement('p');
@@ -1410,8 +1499,6 @@ function openAgentSheet(agent) {
       archWrap.appendChild(archBtn);
       actions.appendChild(archWrap);
     }
-
-    if (actions.childNodes.length) body.appendChild(actions);
   } else if (!canChat) {
     const note = document.createElement('p');
     note.className = 'magnus-detail-note';
@@ -1420,6 +1507,8 @@ function openAgentSheet(agent) {
       : 'Not currently bridged to a live chat thread.';
     body.appendChild(note);
   }
+
+  if (actions.childNodes.length) body.appendChild(actions);
 
   openModal(sheet, $('magnus-agent-close'));
 }
