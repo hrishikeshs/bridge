@@ -212,7 +212,7 @@ export function structuredMarkdown(text) {
       pre.className = 'md-pre';
       const code = document.createElement('code');
       if (fence[1]) code.dataset.lang = fence[1];
-      code.textContent = buf.join('\n');
+      appendUrlsOnly(code, buf.join('\n'));
       pre.appendChild(code);
       root.appendChild(pre);
       continue;
@@ -308,14 +308,79 @@ export function appendPlain(container, chunk) {
   }
 }
 
-/* Minimal inline markdown for bubbles — **bold**, *italic*, `code` — built
-   from DOM nodes exactly like the linkifier (never innerHTML), so message
-   content still cannot inject markup. Single-level on purpose: code spans
-   don't linkify, bold/italic contents still do. Anything unmatched renders
-   as the literal text it always was. */
+/**
+ * Validate and trim trailing sentence punctuation from a matched http(s) URL.
+ * Returns null for any non-http(s) scheme or malformed URL (strict XSS guard).
+ * @param {string} raw
+ * @returns {string | null}
+ */
+function sanitizeHttpUrl(raw) {
+  let url = raw;
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if ('.,!?;:\'"]}>'.includes(last)) {
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      const opens = (url.match(/\(/g) || []).length;
+      const closes = (url.match(/\)/g) || []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  if (!/^https?:\/\/[^\s<>"'`]+$/i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  } catch (_) {
+    return null;
+  }
+  return url;
+}
+
+/** @param {string} url @param {string} [label] @returns {HTMLAnchorElement} */
+function createExternalLink(url, label) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.textContent = label || url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  return a;
+}
+
+/* Append TEXT to PARENT, turning only http(s) URLs into tappable links (never
+   @mentions — safe for inline code spans and fenced code blocks). */
+/** @param {HTMLElement} parent @param {string} text */
+export function appendUrlsOnly(parent, text) {
+  const re = /https?:\/\/[^\s<>"'`]+/gi;
+  let cursor = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const url = sanitizeHttpUrl(m[0]);
+    if (!url) continue;
+    if (m.index > cursor) {
+      parent.appendChild(document.createTextNode(text.slice(cursor, m.index)));
+    }
+    parent.appendChild(createExternalLink(url, url));
+    cursor = m.index + url.length;
+  }
+  if (cursor < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(cursor)));
+  }
+}
+
+/* Minimal inline markdown for bubbles — `code`, [label](https://...), **bold**,
+   *italic* — built from DOM nodes exactly like the linkifier (never innerHTML),
+   so message content still cannot inject markup. Inline code spans linkify
+   http(s) URLs (not @mentions) so backticked links stay tappable while keeping
+   code styling; markdown links only activate for validated http(s) schemes. */
 /** @param {HTMLElement} parent @param {string} text */
 export function appendRich(parent, text) {
-  const re = /(`[^`\n]+`)|(\*\*(?=\S)[^*]+?(?<=\S)\*\*)|(\*(?=\S)[^*\n]+?(?<=\S)\*)/g;
+  const re = /(`[^`\n]+`)|(\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))|(\*\*(?=\S)[^*]+?(?<=\S)\*\*)|(\*(?=\S)[^*\n]+?(?<=\S)\*)/g;
   let cursor = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
@@ -323,15 +388,22 @@ export function appendRich(parent, text) {
     if (m[1]) {
       const code = document.createElement('code');
       code.className = 'md-code';
-      code.textContent = m[1].slice(1, -1);
+      appendUrlsOnly(code, m[1].slice(1, -1));
       parent.appendChild(code);
     } else if (m[2]) {
+      const url = sanitizeHttpUrl(m[4]);
+      if (url) {
+        parent.appendChild(createExternalLink(url, m[3]));
+      } else {
+        parent.appendChild(document.createTextNode(m[2]));
+      }
+    } else if (m[5]) {
       const b = document.createElement('strong');
-      appendLinkified(b, m[2].slice(2, -2));
+      appendLinkified(b, m[5].slice(2, -2));
       parent.appendChild(b);
     } else {
       const i = document.createElement('em');
-      appendLinkified(i, m[3].slice(1, -1));
+      appendLinkified(i, m[6].slice(1, -1));
       parent.appendChild(i);
     }
     cursor = m.index + m[0].length;
@@ -344,24 +416,17 @@ export function appendRich(parent, text) {
    nodes directly — never innerHTML — so message content cannot inject markup. */
 /** @param {HTMLElement} parent @param {string} text */
 export function appendLinkified(parent, text) {
-  const re = /(https?:\/\/[^\s]+)|((?:^|[\s(])@[A-Za-z0-9][A-Za-z0-9_-]{0,63}\b)/g;
+  const re = /(https?:\/\/[^\s<>"'`]+)|((?:^|[\s(])@[A-Za-z0-9][A-Za-z0-9_-]{0,63}\b)/gi;
   let cursor = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
     if (m[1]) {
-      let url = m[1];
-      const trail = url.match(/[.,!?;:'")\]}>]+$/);
-      if (trail) url = url.slice(0, -trail[0].length);
+      const url = sanitizeHttpUrl(m[1]);
       if (!url) continue;
       if (m.index > cursor) {
         parent.appendChild(document.createTextNode(text.slice(cursor, m.index)));
       }
-      const a = document.createElement('a');
-      a.href = url;                 // regex guarantees an http(s) scheme
-      a.textContent = url;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      parent.appendChild(a);
+      parent.appendChild(createExternalLink(url, url));
       cursor = m.index + url.length;
     } else if (m[2]) {
       const raw = m[2];
@@ -423,6 +488,7 @@ export function plainPreview(text) {
   return (text || '')
     .replace(/\[thinking\][\s\S]*?(?:\[end-thinking\]|\[\/thinking\]|(?=\[response\])|$)/g, '')
     .replace(/\[(?:end[- ]?|\/)?response\]/gi, '')
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\*([^*\n]+)\*/g, '$1')
     .replace(/`([^`]+)`/g, '$1')

@@ -923,7 +923,12 @@ header {
 /* ---- rich text: thinking pills, show-more ---- */
 
 .rich .plain { white-space: pre-wrap; }
-.rich a { color: var(--accent); text-decoration: underline; word-break: break-all; }
+.rich a,
+.md-doc a { color: var(--accent); text-decoration: underline; word-break: break-all; }
+.msg.sent .rich a { color: var(--out-ink); }
+.md-code a,
+.md-pre a { color: var(--accent); text-decoration: underline; }
+.msg.sent .md-code a { color: var(--out-ink); }
 
 .think-pill {
   display: block;
